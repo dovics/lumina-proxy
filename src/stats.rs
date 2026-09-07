@@ -12,11 +12,19 @@ use tokio::time::{Duration, Instant};
 use crate::config::StatisticsConfig;
 use crate::types::ProxyError;
 
+/// Separator used in the aggregation buffer key.
+/// Uses the ASCII unit separator so it never collides with characters
+/// found in model names or upstream URLs (which contain ':' and '/').
+const KEY_SEPARATOR: char = '\u{1f}';
+
 /// In-memory request metrics for aggregation buffering
 #[derive(Debug, Clone)]
 pub struct RequestMetrics {
     pub model: String,
     pub provider: String,
+    /// Upstream label (base_url / url) - distinguishes weighted upstreams
+    /// serving the same model
+    pub upstream: String,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub duration_ms: u64,
@@ -32,6 +40,7 @@ pub struct AggregatedStats {
     pub period_end: DateTime<Utc>,
     pub model: String,
     pub provider: String,
+    pub upstream: String,
     pub request_count: u64,
     pub success_count: u64,
     pub error_count: u64,
@@ -114,9 +123,10 @@ impl StatsWriter {
                                 continue;
                             }
 
-                            let parts: Vec<&str> = key.split(':').collect();
-                            let model = parts.first().unwrap_or(&"").to_string();
-                            let provider = parts.get(1).unwrap_or(&"").to_string();
+                            let parts: Vec<&str> = key.split(KEY_SEPARATOR).collect();
+                            let model = parts.first().copied().unwrap_or("").to_string();
+                            let provider = parts.get(1).copied().unwrap_or("").to_string();
+                            let upstream = parts.get(2).copied().unwrap_or("").to_string();
 
                             let request_count = metrics.len() as u64;
                             let success_count = metrics.iter().filter(|m| m.status == "success").count() as u64;
@@ -156,6 +166,7 @@ impl StatsWriter {
                                 period_end,
                                 model,
                                 provider,
+                                upstream,
                                 request_count,
                                 success_count,
                                 error_count,
@@ -201,7 +212,10 @@ impl StatsWriter {
             return Ok(());
         }
 
-        let key = format!("{}:{}", metric.model, metric.provider);
+        let key = format!(
+            "{}{}{}{}{}",
+            metric.model, KEY_SEPARATOR, metric.provider, KEY_SEPARATOR, metric.upstream
+        );
         let mut buffer = self.buffer.lock().await;
         buffer.entry(key).or_insert_with(Vec::new).push(metric);
 

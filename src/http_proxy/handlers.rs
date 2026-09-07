@@ -181,10 +181,7 @@ pub async fn handle_connect_tunnel(
     // is in the authority part, not the path. Use authority().unwrap().as_str()
     // to get the host:port format directly from the request URI.
     let uri = req.uri().clone();
-    let host_port = uri
-        .authority()
-        .map(|a| a.as_str())
-        .unwrap_or_default();
+    let host_port = uri.authority().map(|a| a.as_str()).unwrap_or_default();
 
     // Parse host:port format
     let parts: Vec<&str> = host_port.split(':').collect();

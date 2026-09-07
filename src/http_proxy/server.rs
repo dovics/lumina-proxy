@@ -4,9 +4,9 @@ use super::auth::{ProxyAuthState, proxy_auth_middleware};
 use super::handlers::{ProxyHandlerState, proxy_dispatch_handler};
 use anyhow::Result;
 use arc_swap::ArcSwap;
+use axum::Router;
 use axum::extract::ConnectInfo;
 use axum::extract::DefaultBodyLimit;
-use axum::Router;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -221,11 +221,7 @@ async fn handle_https_tunnel(
 
     let authority = parts[1];
 
-    tracing::debug!(
-        "HTTPS tunnel request from {} to {}",
-        remote_addr,
-        authority
-    );
+    tracing::debug!("HTTPS tunnel request from {} to {}", remote_addr, authority);
 
     // Parse authority (host:port)
     let (host, port) = match parse_authority(authority) {

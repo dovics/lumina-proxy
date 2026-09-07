@@ -1,4 +1,5 @@
-use lumina::config::{Config, ProviderType};
+use lumina::config::{Config, ProviderType, select_weighted_backend};
+use rand::SeedableRng;
 
 #[test]
 fn test_parse_valid_config() {
@@ -100,7 +101,122 @@ routes:
 }
 
 #[test]
-fn test_find_backend_for_model() {
+fn test_find_backends_for_model() {
+    let yaml = r#"
+server:
+  port: 8080
+  host: "0.0.0.0"
+
+logging:
+  level: "info"
+  console: true
+
+statistics:
+  enabled: false
+
+routes:
+  - model_name: "gpt-4o"
+    provider_type: "openai"
+    base_url: "https://primary.example.com"
+    api_key: "sk-test"
+    weight: 3
+    enabled: true
+
+  - model_name: "gpt-4o"
+    provider_type: "openai-compatible"
+    base_url: "https://secondary.example.com"
+    api_key: "sk-test"
+    weight: 1
+    enabled: true
+
+  - model_name: "gpt-4o"
+    provider_type: "openai"
+    base_url: "https://disabled.example.com"
+    api_key: "sk-test"
+    enabled: false
+
+  - model_name: "llama3:8b"
+    provider_type: "ollama"
+    base_url: "http://localhost:11434"
+    api_key: "ollama"
+    enabled: true
+
+  - model_name: "disabled-model"
+    provider_type: "openai"
+    api_key: "sk-test"
+    enabled: false
+"#;
+    let config: Config = serde_yaml::from_str(yaml).unwrap();
+
+    // Returns all enabled candidates in config order
+    let candidates = config.find_backends_for_model("gpt-4o");
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(
+        candidates[0].upstream_label(),
+        "https://primary.example.com"
+    );
+    assert_eq!(
+        candidates[1].upstream_label(),
+        "https://secondary.example.com"
+    );
+
+    // Weighted pick always returns one of the enabled candidates
+    for _ in 0..100 {
+        let picked = config.pick_backend_for_model("gpt-4o").unwrap();
+        assert_eq!(picked.model_name, "gpt-4o");
+        assert!(picked.enabled);
+    }
+
+    // Single-upstream model works as before
+    let found = config.find_backends_for_model("llama3:8b");
+    assert_eq!(found.len(), 1);
+    assert!(matches!(found[0].provider_type, ProviderType::Ollama));
+
+    // Disabled-only model yields no candidates
+    assert!(config.find_backends_for_model("disabled-model").is_empty());
+    assert!(config.pick_backend_for_model("disabled-model").is_none());
+
+    // Non-existent model
+    assert!(config.find_backends_for_model("non-existent").is_empty());
+    assert!(config.pick_backend_for_model("non-existent").is_none());
+}
+
+#[test]
+fn test_duplicate_model_names_are_valid() {
+    let yaml = r#"
+server:
+  port: 8080
+  host: "0.0.0.0"
+
+logging:
+  level: "info"
+  console: true
+
+statistics:
+  enabled: false
+
+routes:
+  - model_name: "gpt-4o"
+    provider_type: "openai"
+    base_url: "https://primary.example.com"
+    api_key: "sk-test"
+    enabled: true
+
+  - model_name: "gpt-4o"
+    provider_type: "openai-compatible"
+    base_url: "https://secondary.example.com"
+    api_key: "sk-test"
+    enabled: true
+"#;
+    let config: Config = serde_yaml::from_str(yaml).unwrap();
+    // Duplicate model names are legal (multiple weighted upstreams)
+    config
+        .validate()
+        .expect("duplicate model names should validate");
+}
+
+#[test]
+fn test_weight_defaults_to_one() {
     let yaml = r#"
 server:
   port: 8080
@@ -118,37 +234,127 @@ routes:
     provider_type: "openai"
     api_key: "sk-test"
     enabled: true
-
-  - model_name: "llama3:8b"
-    provider_type: "ollama"
-    base_url: "http://localhost:11434"
-    api_key: "ollama"
-    enabled: true
-
-  - model_name: "disabled-model"
-    provider_type: "openai"
-    api_key: "sk-test"
-    enabled: false
 "#;
     let config: Config = serde_yaml::from_str(yaml).unwrap();
+    assert_eq!(config.routes[0].weight, 1);
+}
 
-    // Found existing enabled model
-    let found = config.find_backend_for_model("gpt-4o");
-    assert!(found.is_some());
-    assert_eq!(found.unwrap().model_name, "gpt-4o");
+#[test]
+fn test_weight_zero_is_rejected() {
+    let yaml = r#"
+server:
+  port: 8080
+  host: "0.0.0.0"
 
-    // Found another enabled model
-    let found = config.find_backend_for_model("llama3:8b");
-    assert!(found.is_some());
-    assert!(matches!(found.unwrap().provider_type, ProviderType::Ollama));
+logging:
+  level: "info"
+  console: true
 
-    // Not found - disabled model should not be found
-    let found = config.find_backend_for_model("disabled-model");
-    assert!(found.is_none());
+statistics:
+  enabled: false
 
-    // Not found - non-existent model
-    let found = config.find_backend_for_model("non-existent");
-    assert!(found.is_none());
+routes:
+  - model_name: "gpt-4o"
+    provider_type: "openai"
+    base_url: "https://primary.example.com"
+    api_key: "sk-test"
+    weight: 0
+    enabled: true
+"#;
+    let config: Config = serde_yaml::from_str(yaml).unwrap();
+    let err = config.validate().expect_err("weight 0 should be rejected");
+    assert!(
+        err.contains("weight"),
+        "error should mention weight: {}",
+        err
+    );
+}
+
+#[test]
+fn test_weighted_selection_distribution() {
+    let yaml = r#"
+server:
+  port: 8080
+  host: "0.0.0.0"
+
+logging:
+  level: "info"
+  console: true
+
+statistics:
+  enabled: false
+
+routes:
+  - model_name: "lb-model"
+    provider_type: "openai"
+    base_url: "https://heavy.example.com"
+    api_key: "sk-test"
+    weight: 3
+    enabled: true
+
+  - model_name: "lb-model"
+    provider_type: "openai"
+    base_url: "https://light.example.com"
+    api_key: "sk-test"
+    weight: 1
+    enabled: true
+"#;
+    let config: Config = serde_yaml::from_str(yaml).unwrap();
+    let candidates = config.find_backends_for_model("lb-model");
+    assert_eq!(candidates.len(), 2);
+
+    let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+    let trials = 10_000;
+    let mut heavy_hits = 0;
+    for _ in 0..trials {
+        let picked = select_weighted_backend(&candidates, &mut rng).unwrap();
+        if picked.upstream_label() == "https://heavy.example.com" {
+            heavy_hits += 1;
+        }
+    }
+
+    let ratio = f64::from(heavy_hits) / trials as f64;
+    // Weight 3:1 means ~75% of traffic to the heavy upstream; allow +/-5%
+    assert!(
+        (0.70..=0.80).contains(&ratio),
+        "expected heavy upstream ratio ~0.75, got {}",
+        ratio
+    );
+}
+
+#[test]
+fn test_select_weighted_with_empty_candidates() {
+    let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+    assert!(select_weighted_backend(&[], &mut rng).is_none());
+}
+
+#[test]
+fn test_upstream_label_falls_back_to_url() {
+    let yaml = r#"
+server:
+  port: 8080
+  host: "0.0.0.0"
+
+logging:
+  level: "info"
+  console: true
+
+statistics:
+  enabled: false
+
+routes:
+  - model_name: "m1"
+    provider_type: "openai-compatible"
+    url: "https://example.com/chat/completions"
+    api_key: "sk-test"
+    enabled: true
+"#;
+    let config: Config = serde_yaml::from_str(yaml).unwrap();
+    // Falls back to `url` when `base_url` is absent
+    assert_eq!(
+        config.routes[0].upstream_label(),
+        "https://example.com/chat/completions"
+    );
 }
 
 #[test]

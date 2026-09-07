@@ -541,6 +541,7 @@ pub async fn handle_streaming(
     let pinned_transformed = Box::pin(transformed_stream);
     let model_clone = model.clone();
     let provider_type_clone = provider_type;
+    let upstream_label_clone = route.upstream_label().to_string();
     let token_counter_clone = token_counter.clone();
 
     let final_stream = futures_util::stream::unfold(
@@ -549,6 +550,7 @@ pub async fn handle_streaming(
             stats_writer_snapshot,
             model_clone,
             provider_type_clone,
+            upstream_label_clone,
             prompt_tokens,
             start_time,
             token_counter_clone,
@@ -561,6 +563,7 @@ pub async fn handle_streaming(
             stats_writer,
             model,
             provider_type,
+            upstream_label,
             prompt_tokens,
             start_time,
             token_counter_clone,
@@ -581,6 +584,7 @@ pub async fn handle_streaming(
                         stats_writer,
                         model,
                         provider_type,
+                        upstream_label,
                         prompt_tokens,
                         start_time,
                         token_counter_clone,
@@ -641,6 +645,7 @@ pub async fn handle_streaming(
                             let metric = RequestMetrics {
                                 model: model.clone(),
                                 provider: format!("{:?}", provider_type).to_lowercase(),
+                                upstream: upstream_label.clone(),
                                 prompt_tokens: prompt_tokens as u64,
                                 completion_tokens: completion_tokens as u64,
                                 duration_ms,
@@ -660,6 +665,7 @@ pub async fn handle_streaming(
                                 stats_writer,
                                 model,
                                 provider_type,
+                                upstream_label,
                                 prompt_tokens,
                                 start_time,
                                 token_counter_clone,
@@ -694,6 +700,7 @@ pub async fn handle_streaming(
                         let metric = RequestMetrics {
                             model: model.clone(),
                             provider: format!("{:?}", provider_type).to_lowercase(),
+                            upstream: upstream_label.clone(),
                             prompt_tokens: prompt_tokens as u64,
                             completion_tokens: completion_tokens as u64,
                             duration_ms,
@@ -713,6 +720,7 @@ pub async fn handle_streaming(
                             stats_writer,
                             model,
                             provider_type,
+                            upstream_label,
                             prompt_tokens,
                             start_time,
                             token_counter_clone,

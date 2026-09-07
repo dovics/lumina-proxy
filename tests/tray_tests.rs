@@ -1,3 +1,4 @@
+#![cfg(feature = "tray")]
 #[cfg(test)]
 mod tests {
     use std::env;

@@ -209,6 +209,7 @@ pub async fn handle_non_streaming(
         let metric = RequestMetrics {
             model: model.clone(),
             provider: format!("{:?}", route.provider_type).to_lowercase(),
+            upstream: route.upstream_label().to_string(),
             prompt_tokens: prompt_tokens as u64,
             completion_tokens: completion_tokens as u64,
             duration_ms,

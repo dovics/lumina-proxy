@@ -68,13 +68,21 @@ pub async fn proxy_handler(
 
     let config = state.config.load();
     let model = req.model.clone();
-    let Some(route) = config.find_backend_for_model(&model) else {
+    let Some(route) = config.pick_backend_for_model(&model) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("No backend route configured for model: {}", model) })),
         )
             .into_response();
     };
+
+    tracing::info!(
+        model = %model,
+        provider_type = ?route.provider_type,
+        upstream = %route.upstream_label(),
+        weight = route.weight,
+        "Routed request to weighted upstream"
+    );
 
     let backend_url = match build_backend_url(route, &model) {
         Ok(url) => url,
@@ -157,7 +165,7 @@ pub async fn responses_handler(
         "Looking up backend route for model"
     );
 
-    let Some(route) = config.find_backend_for_model(&model) else {
+    let Some(route) = config.pick_backend_for_model(&model) else {
         tracing::error!(
             model = %model,
             available_models = ?config.routes.iter().map(|r| &r.model_name).collect::<Vec<_>>(),
@@ -169,6 +177,14 @@ pub async fn responses_handler(
         )
             .into_response();
     };
+
+    tracing::info!(
+        model = %model,
+        provider_type = ?route.provider_type,
+        upstream = %route.upstream_label(),
+        weight = route.weight,
+        "Routed request to weighted upstream"
+    );
 
     tracing::debug!(
         model = %model,
@@ -407,7 +423,13 @@ pub async fn models_handler(State(state): State<Arc<ProxyState>>) -> impl IntoRe
 
     let config = state.config.load();
     let mut data = Vec::new();
+    let mut seen_models = std::collections::HashSet::new();
     for route in config.routes.iter().filter(|route| route.enabled) {
+        // Multiple routes may share a model_name (weighted upstreams) - list
+        // each model once, using its first configured upstream for metadata
+        if !seen_models.insert(route.model_name.clone()) {
+            continue;
+        }
         let model_info = fetch_upstream_model_info(&state.client, route, created).await;
         data.push(model_info);
     }
@@ -536,17 +558,29 @@ pub async fn reload_config_handler(State(state): State<Arc<ProxyState>>) -> impl
 pub async fn get_config_handler(State(state): State<Arc<ProxyState>>) -> impl IntoResponse {
     let config = state.config.load();
 
-    let routes: Vec<_> = config
-        .routes
-        .iter()
-        .map(|route| {
-            json!({
+    // Group routes by model_name: each model lists its weighted upstreams
+    let mut routes: Vec<serde_json::Value> = Vec::new();
+    let mut model_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for route in &config.routes {
+        let upstream = json!({
+            "provider_type": format!("{:?}", route.provider_type).to_lowercase(),
+            "upstream": route.upstream_label(),
+            "weight": route.weight,
+            "enabled": route.enabled
+        });
+        if let Some(&idx) = model_index.get(route.model_name.as_str()) {
+            routes[idx]["upstreams"]
+                .as_array_mut()
+                .expect("upstreams must be an array")
+                .push(upstream);
+        } else {
+            model_index.insert(route.model_name.as_str(), routes.len());
+            routes.push(json!({
                 "model_name": route.model_name,
-                "provider_type": format!("{:?}", route.provider_type).to_lowercase(),
-                "enabled": route.enabled
-            })
-        })
-        .collect();
+                "upstreams": [upstream]
+            }));
+        }
+    }
 
     let response = json!({
         "server": {

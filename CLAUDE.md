@@ -89,6 +89,12 @@ Platform ─────────┼──▶                              �
    - Invalid configs are rejected with errors logged
    - Old valid configuration remains active
 
+5. **Weighted Multi-Upstream Routing**
+   - Multiple routes may share the same `model_name` - each is an upstream candidate
+   - Traffic is distributed via weighted random selection (`Config::pick_backend_for_model` → `select_weighted_backend` in `config.rs`)
+   - `weight` defaults to 1 and must be >= 1; use `enabled: false` to drain an upstream
+   - `/v1/models` deduplicates by `model_name`; stats aggregate per `model + provider + upstream`
+
 ### Module Responsibilities
 
 | Module | Key Exports | Purpose |

@@ -1,7 +1,6 @@
 use anyhow::Result;
 use chrono::Utc;
 use serde::Deserialize;
-use std::collections::HashSet;
 use std::fs;
 
 /// Rotation strategy for log files
@@ -174,7 +173,16 @@ pub struct StatisticsConfig {
     pub aggregation_interval_secs: Option<u64>,
 }
 
-/// Route configuration for a model to backend provider
+/// Default weight for a route when `weight` is not specified in config
+fn default_weight() -> u32 {
+    1
+}
+
+/// Route configuration for a model to backend provider.
+///
+/// Multiple routes may share the same `model_name` - each route is an upstream
+/// candidate, and traffic is distributed across enabled candidates according
+/// to their `weight` (weighted random selection).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct RouteConfig {
     /// Model name pattern (exact match for now)
@@ -196,6 +204,11 @@ pub struct RouteConfig {
     /// Only relevant for OpenAI-compatible providers that support both endpoints
     #[serde(default)]
     pub use_native_responses: bool,
+    /// Relative weight for weighted load balancing across routes with the same
+    /// `model_name`. Higher weight receives proportionally more traffic.
+    /// Defaults to 1; must be >= 1 (use `enabled: false` to drain an upstream).
+    #[serde(default = "default_weight")]
+    pub weight: u32,
     /// Whether this route is enabled
     pub enabled: bool,
 }
@@ -207,6 +220,16 @@ impl RouteConfig {
             .as_ref()
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.model_name)
+    }
+
+    /// Human-readable label identifying this upstream (base_url or full url),
+    /// used for logging and per-upstream statistics aggregation
+    pub fn upstream_label(&self) -> &str {
+        self.base_url
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.url.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or("")
     }
 }
 
@@ -258,14 +281,17 @@ impl Config {
             return Err("Routes list cannot be empty".to_string());
         }
 
-        // Check for duplicate model names and validate each route
-        let mut seen_models = HashSet::new();
+        // Validate each route. Multiple routes may share a model_name - they
+        // act as weighted upstream candidates for that model.
         for route in &self.routes {
             if route.model_name.is_empty() {
                 return Err("Route model_name cannot be empty".to_string());
             }
-            if !seen_models.insert(&route.model_name) {
-                return Err(format!("Duplicate model name: {}", route.model_name));
+            if route.weight == 0 {
+                return Err(format!(
+                    "Route weight for model '{}' must be >= 1 (set enabled: false to disable an upstream)",
+                    route.model_name
+                ));
             }
             if let Some(upstream) = &route.upstream_model
                 && upstream.is_empty()
@@ -332,10 +358,44 @@ impl Config {
         Ok(config)
     }
 
-    /// Find the backend route for a given model name
-    pub fn find_backend_for_model(&self, model: &str) -> Option<&RouteConfig> {
+    /// Find all enabled upstream candidates for a given model name,
+    /// in configuration order
+    pub fn find_backends_for_model(&self, model: &str) -> Vec<&RouteConfig> {
         self.routes
             .iter()
-            .find(|route| route.enabled && route.model_name == model)
+            .filter(|route| route.enabled && route.model_name == model)
+            .collect()
     }
+
+    /// Pick an upstream for the given model using weighted random selection
+    /// across all enabled candidates. Returns None if no route matches.
+    pub fn pick_backend_for_model(&self, model: &str) -> Option<&RouteConfig> {
+        let candidates = self.find_backends_for_model(model);
+        select_weighted_backend(&candidates, &mut rand::thread_rng())
+    }
+}
+
+/// Select one candidate from a list of routes using weighted random selection.
+/// Each candidate's chance is proportional to its `weight`. Returns None if
+/// the list is empty. The RNG is passed in so tests can use a seeded rng.
+pub fn select_weighted_backend<'a, R: rand::Rng>(
+    candidates: &[&'a RouteConfig],
+    rng: &mut R,
+) -> Option<&'a RouteConfig> {
+    let total_weight: u64 = candidates.iter().map(|r| u64::from(r.weight)).sum();
+    if total_weight == 0 {
+        return None;
+    }
+
+    let mut roll = rng.gen_range(0..total_weight);
+    for route in candidates {
+        let weight = u64::from(route.weight);
+        if roll < weight {
+            return Some(route);
+        }
+        roll -= weight;
+    }
+
+    // Unreachable given roll < total_weight, but fall back to the last candidate
+    candidates.last().copied()
 }

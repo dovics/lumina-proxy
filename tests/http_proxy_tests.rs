@@ -15,7 +15,7 @@ fn test_proxy_config_default_ports() {
 fn test_proxy_config_default_blocked() {
     // Test default blocked ports
     let blocked = HttpForwardProxyConfig::default_blocked_ports();
-    assert!(blocked.contains(&22));    // SSH
+    assert!(blocked.contains(&22)); // SSH
     assert!(blocked.contains(&3306)); // MySQL
     assert!(blocked.contains(&6379)); // Redis
 }

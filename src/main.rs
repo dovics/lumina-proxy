@@ -144,14 +144,8 @@ fn main() -> Result<()> {
             Err(e) => tracing::error!("Signal handler failed: {:?}", e),
         }
 
-        // Send shutdown signal to server
-        std::thread::spawn({
-            let shutdown_tx = shutdown_tx.clone();
-            move || {
-                let rt = tokio::runtime::Runtime::new().unwrap();
-                let _ = rt.block_on(shutdown_tx.send(()));
-            }
-        });
+        // Send shutdown signal to server (broadcast::Sender::send is synchronous)
+        let _ = shutdown_tx.send(());
     }
 
     // Wait for server to finish and log any errors/panics

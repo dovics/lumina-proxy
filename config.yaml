@@ -68,11 +68,16 @@ statistics:
   aggregation_interval_secs: 60   # 聚合间隔（秒）
 
 # 路由配置
+# 同一个 model_name 可以配置多条路由：每条路由是一个 upstream，
+# 请求按 weight（权重，默认 1）在所有 enabled 的 upstream 之间加权随机分配。
+# 例如权重 3:1 表示大约 75% / 25% 的流量分布。
+# 临时摘除某个 upstream 用 enabled: false（weight 必须 >= 1，不能为 0）。
 routes:
   - model_name: "gpt-4o"
     provider_type: "openai"          # openai | ollama | anthropic | gemini | openai-compatible
     base_url: "https://api.openai.com"
     api_key: "sk-xxxx"
+    weight: 3                        # 可选，默认 1；该 upstream 接收约 3/4 的流量
     enabled: true
 
   - model_name: "claude-3-opus"
@@ -99,10 +104,20 @@ routes:
     api_key: "ollama"                     # Ollama 本地通常不需要，可填任意值
     enabled: true
 
-  # Example with model alias: client requests "gpt-4o", proxy sends "gpt-4o-2024-08-06" to upstream
+  # 第二个 gpt-4o upstream：权重 1，与上面的权重 3 配对，约接收 1/4 流量
   - model_name: "gpt-4o"
-    upstream_model: "gpt-4o-2024-08-06"
-    provider_type: "openai"
-    base_url: "https://api.openai.com"
-    api_key: "sk-xxxx"
-    enabled: true
+    provider_type: "openai-compatible"
+    base_url: "https://backup.example.com"
+    api_key: "sk-yyyy"
+    weight: 1
+    enabled: false  # 示例默认关闭；改为 true 即启用加权分流
+
+  # upstream_model 别名也可与多 upstream 组合使用：
+  # 客户端请求 "gpt-4o"，该 upstream 实际发送 "gpt-4o-2024-08-06"
+  # - model_name: "gpt-4o"
+  #   upstream_model: "gpt-4o-2024-08-06"
+  #   provider_type: "openai"
+  #   base_url: "https://api.openai.com"
+  #   api_key: "sk-xxxx"
+  #   weight: 1
+  #   enabled: true
