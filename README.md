@@ -34,8 +34,66 @@ You can download pre-built binaries from the [Releases](https://github.com/dovic
 
 - **Windows**: `lumina-windows-x86_64.tar.gz` (with system tray support)
 - **Linux**: `lumina-linux-x86_64.tar.gz`
+- **Linux (Arch)**: `lumina-arch-x86_64.tar.gz`
 - **macOS (Intel)**: `lumina-macos-x86_64.tar.gz`
 - **macOS (Apple Silicon)**: `lumina-macos-aarch64.tar.gz`
+
+### One-click Install on Linux (systemd)
+
+The install script downloads the latest release and registers a systemd service
+with auto-start on boot. It runs in two modes, chosen automatically:
+
+**User mode (no sudo)** — installs into your home directory:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dovics/lumina-proxy/main/install.sh | bash
+
+# Pin a specific version:
+curl -fsSL https://raw.githubusercontent.com/dovics/lumina-proxy/main/install.sh | VERSION=v0.1.0 bash
+
+# Uninstall (keeps config/data by default; --purge removes everything):
+curl -fsSL https://raw.githubusercontent.com/dovics/lumina-proxy/main/install.sh | bash -s uninstall
+```
+
+| Path | Purpose |
+|------|---------|
+| `~/.local/bin/lumina` | Binary |
+| `~/.config/lumina/config.yaml` | Config (never overwritten on upgrade; honors `$XDG_CONFIG_HOME`) |
+| `~/.local/share/lumina/` | Working directory: `lumina.log`, `stats.jsonl` (honors `$XDG_DATA_HOME`) |
+| `~/.config/systemd/user/lumina.service` | systemd **user** unit |
+
+Manage with `systemctl --user {status,restart,stop} lumina`, logs via
+`journalctl --user -u lumina -f`. Boot auto-start without logging in is enabled
+via `loginctl enable-linger` (the script does this automatically; if polkit
+denies it, run `sudo loginctl enable-linger $USER` once).
+
+**System mode (sudo)** — installs system-wide and runs as a dedicated `lumina`
+user:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dovics/lumina-proxy/main/install.sh | sudo bash
+curl -fsSL ... | sudo bash -s uninstall   # uninstall
+```
+
+| Path | Purpose |
+|------|---------|
+| `/usr/local/bin/lumina` | Binary |
+| `/etc/lumina/config.yaml` | Config (never overwritten on upgrade) |
+| `/var/lib/lumina/` | Working directory: `lumina.log`, `stats.jsonl` |
+| `/etc/systemd/system/lumina.service` | systemd system unit |
+
+Notes for both modes:
+
+- Runtime libraries (GTK3/appindicator/libxdo, for the tray-enabled binary)
+  must be present. System mode installs them automatically via the distro
+  package manager; user mode checks for them and prints the exact `sudo
+  apt/dnf/pacman/zypper install ...` command if anything is missing. The tray
+  is skipped automatically on headless machines.
+- After installing, edit the config file with your upstream API keys and
+  restart the service (or hot-reload via `POST /v1/admin/reload-config`).
+- Supported distros: Debian/Ubuntu, Fedora/RHEL/Rocky/Alma, Arch/Manjaro,
+  openSUSE (x86_64; other architectures need building from source with
+  `--no-default-features`).
 
 ### Creating a Release
 

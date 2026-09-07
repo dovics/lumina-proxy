@@ -82,3 +82,58 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}.tar.gz
+
+  build-arch:
+    name: Build on Arch Linux
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+
+    steps:
+      # Must run before checkout: the archlinux image ships neither git (needed
+      # by actions/checkout) nor curl (needed by rustup).
+      - name: Install system dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git curl \
+            libxcb libayatana-appindicator xdotool
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          # Dedicated key: Arch's glibc differs from ubuntu-latest, sharing the
+          # target/ cache across distros would poison build artifacts.
+          key: arch-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Run tests
+        run: cargo test --release
+
+      - name: Run clippy
+        run: cargo clippy --release -- -D warnings
+
+      - name: Prepare artifact
+        run: |
+          mkdir -p artifact
+          cp target/release/lumina artifact/
+          cp config.yaml artifact/
+          cd artifact
+          tar -czf ../lumina-arch-x86_64.tar.gz *
+          cd ..
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumina-arch-x86_64
+          path: lumina-arch-x86_64.tar.gz
