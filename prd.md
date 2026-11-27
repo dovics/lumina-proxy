@@ -21,8 +21,9 @@
 
 ### 2.1 统一 API 接口
 * **兼容性**: 模拟标准的 OpenAI Chat Completions API 协议 (`/v1/chat/completions`)。
+* **对等入口**: 同时对外提供 Anthropic Messages API (`/v1/messages`、`/v1/messages/count_tokens`) 与 OpenAI Responses API (`/v1/responses`)，Anthropic SDK 客户端（含 Claude Code）可直接接入；鉴权同时接受 `Authorization: Bearer <token>` 与 `x-api-key: <token>`。
 * **透传功能**: 支持流式 (Streaming) 和非流式响应。
-* **入口唯一**: 所有模型都通过同一个 endpoint 访问。
+* **入口唯一**: 所有模型都通过同一组 endpoint 访问，按 `model` 字段路由。
 
 ### 2.2 动态模型路由 (Routing)
 * **路由规则**: 支持在配置文件中根据请求的 `model` 字段转发到不同的下游地址。

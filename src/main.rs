@@ -16,8 +16,8 @@ use lumina::config::Config;
 use lumina::http_proxy::HttpForwardProxyServer;
 use lumina::logging::init_logging;
 use lumina::proxy::{
-    ProxyState, get_config_handler, models_handler, proxy_handler, reload_config_handler,
-    responses_handler,
+    ProxyState, count_tokens_handler, get_config_handler, messages_handler, models_handler,
+    proxy_handler, reload_config_handler, responses_handler,
 };
 use lumina::stats::StatsWriter;
 
@@ -231,6 +231,8 @@ async fn run_server_with_shared_config(
     let mut router = Router::new()
         .route("/v1/chat/completions", post(proxy_handler))
         .route("/v1/responses", post(responses_handler))
+        .route("/v1/messages", post(messages_handler))
+        .route("/v1/messages/count_tokens", post(count_tokens_handler))
         .route("/v1/models", get(models_handler))
         .route("/v1/admin/reload-config", post(reload_config_handler))
         .route("/v1/admin/config", get(get_config_handler));

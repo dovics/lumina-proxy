@@ -814,3 +814,250 @@ pub fn format_responses_sse_event(event_type: &str, data: &serde_json::Value) ->
 pub fn format_responses_sse_done() -> String {
     "data: [DONE]\n\n".to_string()
 }
+
+// =============================================================================
+// Inbound Anthropic Messages API ↔ OpenAI Chat Completions
+// =============================================================================
+
+/// Convert an inbound Anthropic Messages API request (sent by Anthropic SDK
+/// clients) into the internal OpenAI-format request
+pub fn convert_anthropic_messages_to_chat(req: &AnthropicMessagesRequest) -> OpenAIChatRequest {
+    let mut messages: Vec<OpenAIMessage> = Vec::new();
+
+    if let Some(system) = &req.system {
+        let text = system.as_text();
+        if !text.trim().is_empty() {
+            messages.push(OpenAIMessage {
+                role: "system".to_string(),
+                content: Some(MessageContent::String(text)),
+                ..Default::default()
+            });
+        }
+    }
+
+    for msg in &req.messages {
+        match &msg.content {
+            AnthropicInputContent::Text(text) => messages.push(OpenAIMessage {
+                role: msg.role.clone(),
+                content: Some(MessageContent::String(text.clone())),
+                ..Default::default()
+            }),
+            AnthropicInputContent::Blocks(blocks) => {
+                let mut text_parts: Vec<String> = Vec::new();
+                let mut tool_calls: Vec<OpenAIToolCall> = Vec::new();
+
+                for block in blocks {
+                    match block.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                        "text" => {
+                            if let Some(t) = block.get("text").and_then(|t| t.as_str()) {
+                                text_parts.push(t.to_string());
+                            }
+                        }
+                        "tool_use" => {
+                            let id = block
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            let name = block
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            let input = block
+                                .get("input")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            tool_calls.push(OpenAIToolCall {
+                                index: Some(tool_calls.len() as u32),
+                                id: Some(id),
+                                r#type: Some("function".to_string()),
+                                function: Some(OpenAIToolCallFunction {
+                                    name: Some(name),
+                                    arguments: Some(input.to_string()),
+                                }),
+                            });
+                        }
+                        "tool_result" => {
+                            // Tool results are separate OpenAI "tool" messages
+                            let tool_use_id = block
+                                .get("tool_use_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            let result_text = match block.get("content") {
+                                Some(serde_json::Value::String(s)) => s.clone(),
+                                Some(serde_json::Value::Array(arr)) => arr
+                                    .iter()
+                                    .filter_map(|part| {
+                                        part.get("text").and_then(|t| t.as_str()).map(String::from)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                                Some(other) => other.to_string(),
+                                None => String::new(),
+                            };
+                            messages.push(OpenAIMessage {
+                                role: "tool".to_string(),
+                                content: Some(MessageContent::String(result_text)),
+                                tool_call_id: Some(tool_use_id),
+                                ..Default::default()
+                            });
+                        }
+                        other => {
+                            tracing::debug!(
+                                block_type = other,
+                                "Ignoring unsupported Anthropic content block on inbound request"
+                            );
+                        }
+                    }
+                }
+
+                if text_parts.is_empty() && tool_calls.is_empty() {
+                    continue;
+                }
+
+                messages.push(OpenAIMessage {
+                    role: msg.role.clone(),
+                    content: if text_parts.is_empty() {
+                        None
+                    } else {
+                        Some(MessageContent::String(text_parts.join("\n")))
+                    },
+                    tool_calls: if tool_calls.is_empty() {
+                        None
+                    } else {
+                        Some(tool_calls)
+                    },
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    let tools = req.tools.as_ref().map(|tools| {
+        tools
+            .iter()
+            .map(|t| OpenAITool {
+                id: None,
+                r#type: "function".to_string(),
+                function: Some(OpenAIToolFunction {
+                    name: t.name.clone(),
+                    description: t.description.clone(),
+                    parameters: Some(
+                        t.input_schema
+                            .clone()
+                            .unwrap_or_else(|| serde_json::json!({"type": "object"})),
+                    ),
+                    strict: None,
+                }),
+            })
+            .collect::<Vec<_>>()
+    });
+
+    let tool_choice = req.tool_choice.as_ref().and_then(|tc| {
+        if let Some(s) = tc.as_str() {
+            match s {
+                "auto" => Some(OpenAIToolChoice::String("auto".to_string())),
+                "any" => Some(OpenAIToolChoice::String("required".to_string())),
+                "none" => Some(OpenAIToolChoice::String("none".to_string())),
+                _ => None,
+            }
+        } else {
+            tc.get("name")
+                .and_then(|n| n.as_str())
+                .map(|name| OpenAIToolChoice::Object {
+                    type_: "function".to_string(),
+                    function: OpenAIToolChoiceFunction {
+                        name: name.to_string(),
+                    },
+                })
+        }
+    });
+
+    OpenAIChatRequest {
+        model: req.model.clone(),
+        messages,
+        temperature: req.temperature,
+        top_p: req.top_p,
+        max_tokens: req.max_tokens,
+        stream: req.stream,
+        stop: req.stop_sequences.clone(),
+        tools,
+        tool_choice,
+        ..Default::default()
+    }
+}
+
+/// Map an OpenAI finish_reason to an Anthropic stop_reason
+pub fn map_finish_reason_to_stop_reason(finish_reason: Option<&str>) -> String {
+    match finish_reason {
+        Some("length") => "max_tokens".to_string(),
+        Some("tool_calls") | Some("function_call") => "tool_use".to_string(),
+        Some("stop_sequence") => "stop_sequence".to_string(),
+        _ => "end_turn".to_string(),
+    }
+}
+
+/// Convert an OpenAI-format chat response into an Anthropic Messages API response
+pub fn convert_chat_to_anthropic_messages(resp: &OpenAIChatResponse) -> AnthropicMessagesResponse {
+    let choice = resp.choices.first();
+    let message = choice.and_then(|c| c.message.as_ref());
+
+    let mut content: Vec<AnthropicOutputBlock> = Vec::new();
+
+    let text = message
+        .and_then(|m| m.content.as_ref())
+        .map(|c| c.as_string())
+        .unwrap_or_default();
+    if !text.is_empty() {
+        content.push(AnthropicOutputBlock::Text { text });
+    }
+
+    if let Some(tool_calls) = message.and_then(|m| m.tool_calls.as_ref()) {
+        for tc in tool_calls {
+            let name = tc
+                .function
+                .as_ref()
+                .and_then(|f| f.name.clone())
+                .unwrap_or_default();
+            let arguments = tc
+                .function
+                .as_ref()
+                .and_then(|f| f.arguments.clone())
+                .unwrap_or_default();
+            let input = serde_json::from_str::<serde_json::Value>(&arguments)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            content.push(AnthropicOutputBlock::ToolUse {
+                id: tc
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| format!("toolu_{}", current_timestamp())),
+                name,
+                input,
+            });
+        }
+    }
+
+    if content.is_empty() {
+        content.push(AnthropicOutputBlock::Text {
+            text: String::new(),
+        });
+    }
+
+    AnthropicMessagesResponse {
+        id: resp.id.clone(),
+        object_type: "message".to_string(),
+        role: "assistant".to_string(),
+        model: resp.model.clone(),
+        content,
+        stop_reason: Some(map_finish_reason_to_stop_reason(
+            choice.and_then(|c| c.finish_reason.as_deref()),
+        )),
+        stop_sequence: None,
+        usage: AnthropicUsage {
+            input_tokens: resp.usage.prompt_tokens,
+            output_tokens: resp.usage.completion_tokens,
+        },
+    }
+}

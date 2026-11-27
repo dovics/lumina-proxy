@@ -430,6 +430,128 @@ pub struct AnthropicTool {
 }
 
 // =============================================================================
+// Anthropic Messages API - client-facing (inbound) types
+// =============================================================================
+
+/// Anthropic Messages API request as sent by Anthropic SDK clients to
+/// `POST /v1/messages` on this proxy
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AnthropicMessagesRequest {
+    pub model: String,
+    #[serde(default)]
+    pub messages: Vec<AnthropicInputMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system: Option<AnthropicSystemPrompt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_sequences: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<AnthropicInputTool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
+}
+
+/// Anthropic system prompt - either a plain string or an array of text blocks
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AnthropicSystemPrompt {
+    Text(String),
+    Blocks(Vec<AnthropicTextBlock>),
+}
+
+impl AnthropicSystemPrompt {
+    /// Flatten the system prompt into a single string
+    pub fn as_text(&self) -> String {
+        match self {
+            AnthropicSystemPrompt::Text(s) => s.clone(),
+            AnthropicSystemPrompt::Blocks(blocks) => blocks
+                .iter()
+                .filter_map(|b| b.text.as_ref())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+}
+
+/// A text block inside an Anthropic system prompt
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnthropicTextBlock {
+    #[serde(rename = "type")]
+    pub content_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// A single message of an inbound Anthropic conversation
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnthropicInputMessage {
+    pub role: String,
+    pub content: AnthropicInputContent,
+}
+
+/// Anthropic message content - either a plain string or an array of blocks
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AnthropicInputContent {
+    Text(String),
+    Blocks(Vec<serde_json::Value>),
+}
+
+/// Anthropic tool definition as sent by clients
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnthropicInputTool {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<serde_json::Value>,
+}
+
+/// Anthropic Messages API response returned to clients
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnthropicMessagesResponse {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub object_type: String,
+    pub role: String,
+    pub model: String,
+    pub content: Vec<AnthropicOutputBlock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_sequence: Option<String>,
+    pub usage: AnthropicUsage,
+}
+
+/// A content block of an Anthropic response
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum AnthropicOutputBlock {
+    /// Plain text output
+    #[serde(rename = "text")]
+    Text { text: String },
+    /// Tool invocation requested by the model
+    #[serde(rename = "tool_use")]
+    ToolUse {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
+}
+
+// =============================================================================
 // Gemini - Native Types
 // =============================================================================
 

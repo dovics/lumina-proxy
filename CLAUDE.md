@@ -46,6 +46,9 @@ Platform ─────────┼──▶                              �
                    │  │  Axum Server (bg thread)      │  │
                    │  │  ─────────────────────────    │  │
                    │  │  /v1/chat/completions         │  │
+                   │  │  /v1/responses                │  │
+                   │  │  /v1/messages                 │  │
+                   │  │  /v1/messages/count_tokens    │  │
                    │  │  /v1/models                   │  │
                    │  │  /v1/admin/reload-config      │  │
                    │  │  /v1/admin/config             │  │
@@ -100,8 +103,7 @@ Platform ─────────┼──▶                              �
 | Module | Key Exports | Purpose |
 |--------|-------------|---------|
 | `config.rs` | `Config`, `RouteConfig`, `ProviderType` | YAML parsing, validation, route lookup |
-| `proxy.rs` | `ProxyState`, `*_handler` | Core HTTP logic, URL building, streaming |
-| `convert.rs` | `convert_openai_to_*` | Provider-specific request/response translation |
+| `proxy.rs` | `ProxyState`, `*_handler` | Core HTTP logic, URL building, streaming || `convert.rs` | `convert_openai_to_*` | Provider-specific request/response translation |
 | `auth.rs` | `auth_middleware` | Axum layer for token authentication |
 | `stats.rs` | `StatsWriter`, `TokenStats` | Async token usage persistence (JSONL) |
 | `tray.rs` | `TrayManager` | Windows system tray menu and reload triggers |

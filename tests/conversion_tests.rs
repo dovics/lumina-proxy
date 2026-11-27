@@ -762,3 +762,185 @@ fn test_responses_response_serialization() {
 }
 
 // =============================================================================
+// =============================================================================
+// Inbound Anthropic Messages API
+// =============================================================================
+
+#[test]
+fn test_anthropic_messages_request_to_chat() {
+    use lumina::convert::convert_anthropic_messages_to_chat;
+    use lumina::types::AnthropicMessagesRequest;
+
+    let raw = serde_json::json!({
+        "model": "claude-3-5-sonnet",
+        "max_tokens": 512,
+        "temperature": 0.3,
+        "stop_sequences": ["STOP"],
+        "stream": false,
+        "system": [{ "type": "text", "text": "You are terse." }],
+        "messages": [
+            { "role": "user", "content": "Hi" }
+        ]
+    });
+
+    let req: AnthropicMessagesRequest = serde_json::from_value(raw).unwrap();
+    let chat = convert_anthropic_messages_to_chat(&req);
+
+    assert_eq!(chat.model, "claude-3-5-sonnet");
+    assert_eq!(chat.max_tokens, Some(512));
+    assert_eq!(chat.temperature, Some(0.3));
+    assert_eq!(chat.stop, Some(vec!["STOP".to_string()]));
+    assert_eq!(chat.stream, Some(false));
+    assert_eq!(chat.messages.len(), 2);
+    assert_eq!(chat.messages[0].role, "system");
+    assert_eq!(
+        chat.messages[0].content.as_ref().map(|c| c.as_string()),
+        Some("You are terse.".to_string())
+    );
+    assert_eq!(chat.messages[1].role, "user");
+}
+
+#[test]
+fn test_anthropic_tool_use_and_tool_result_roundtrip_to_chat() {
+    use lumina::convert::convert_anthropic_messages_to_chat;
+    use lumina::types::AnthropicMessagesRequest;
+
+    let raw = serde_json::json!({
+        "model": "claude-3-5-sonnet",
+        "max_tokens": 256,
+        "tools": [{
+            "name": "get_weather",
+            "description": "Get weather",
+            "input_schema": { "type": "object", "properties": { "city": { "type": "string" } } }
+        }],
+        "messages": [
+            { "role": "user", "content": "Weather in Paris?" },
+            { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": { "city": "Paris" } }
+            ]},
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "toolu_1", "content": "18C sunny" }
+            ]}
+        ]
+    });
+
+    let req: AnthropicMessagesRequest = serde_json::from_value(raw).unwrap();
+    let chat = convert_anthropic_messages_to_chat(&req);
+
+    assert_eq!(chat.messages.len(), 3);
+    let assistant = &chat.messages[1];
+    assert_eq!(assistant.role, "assistant");
+    let tool_calls = assistant.tool_calls.as_ref().expect("tool_calls expected");
+    assert_eq!(tool_calls.len(), 1);
+    assert_eq!(tool_calls[0].id.as_deref(), Some("toolu_1"));
+    let function = tool_calls[0].function.as_ref().unwrap();
+    assert_eq!(function.name.as_deref(), Some("get_weather"));
+    assert_eq!(function.arguments.as_deref(), Some("{\"city\":\"Paris\"}"));
+
+    let tool_msg = &chat.messages[2];
+    assert_eq!(tool_msg.role, "tool");
+    assert_eq!(tool_msg.tool_call_id.as_deref(), Some("toolu_1"));
+    assert_eq!(
+        tool_msg.content.as_ref().map(|c| c.as_string()),
+        Some("18C sunny".to_string())
+    );
+
+    let tools = chat.tools.as_ref().expect("tools expected");
+    assert_eq!(tools[0].function.as_ref().unwrap().name, "get_weather");
+}
+
+#[test]
+fn test_chat_response_to_anthropic_messages() {
+    use lumina::convert::convert_chat_to_anthropic_messages;
+    use lumina::types::{OpenAIChatResponse, OpenAIChoice, OpenAIUsage};
+
+    let resp = OpenAIChatResponse {
+        id: "chatcmpl-1".to_string(),
+        object: "chat.completion".to_string(),
+        created: 1,
+        model: "gpt-4o".to_string(),
+        choices: vec![OpenAIChoice {
+            index: 0,
+            message: Some(OpenAIMessage {
+                role: "assistant".to_string(),
+                content: Some(MessageContent::String("Hello there".to_string())),
+                ..Default::default()
+            }),
+            delta: None,
+            finish_reason: Some("length".to_string()),
+        }],
+        usage: OpenAIUsage {
+            prompt_tokens: 12,
+            completion_tokens: 4,
+            total_tokens: 16,
+        },
+    };
+
+    let out = convert_chat_to_anthropic_messages(&resp);
+    assert_eq!(out.id, "chatcmpl-1");
+    assert_eq!(out.object_type, "message");
+    assert_eq!(out.role, "assistant");
+    assert_eq!(out.stop_reason.as_deref(), Some("max_tokens"));
+    assert_eq!(out.usage.input_tokens, 12);
+    assert_eq!(out.usage.output_tokens, 4);
+    assert_eq!(out.content.len(), 1);
+    match &out.content[0] {
+        lumina::types::AnthropicOutputBlock::Text { text } => assert_eq!(text, "Hello there"),
+        other => panic!("expected text block, got {:?}", other),
+    }
+
+    // Wire format must carry `type` tags as Anthropic SDK expects
+    let json_str = serde_json::to_string(&out).unwrap();
+    assert!(json_str.contains("\"type\":\"text\""));
+    assert!(json_str.contains("\"type\":\"message\""));
+}
+
+#[test]
+fn test_chat_tool_calls_to_anthropic_tool_use() {
+    use lumina::convert::convert_chat_to_anthropic_messages;
+    use lumina::types::{OpenAIChatResponse, OpenAIChoice, OpenAIUsage};
+
+    let resp = OpenAIChatResponse {
+        id: "chatcmpl-2".to_string(),
+        object: "chat.completion".to_string(),
+        created: 2,
+        model: "gpt-4o".to_string(),
+        choices: vec![OpenAIChoice {
+            index: 0,
+            message: Some(OpenAIMessage {
+                role: "assistant".to_string(),
+                content: None,
+                tool_calls: Some(vec![OpenAIToolCall {
+                    index: Some(0),
+                    id: Some("call_1".to_string()),
+                    r#type: Some("function".to_string()),
+                    function: Some(OpenAIToolCallFunction {
+                        name: Some("get_weather".to_string()),
+                        arguments: Some("{\"city\":\"Paris\"}".to_string()),
+                    }),
+                }]),
+                ..Default::default()
+            }),
+            delta: None,
+            finish_reason: Some("tool_calls".to_string()),
+        }],
+        usage: OpenAIUsage {
+            prompt_tokens: 5,
+            completion_tokens: 3,
+            total_tokens: 8,
+        },
+    };
+
+    let out = convert_chat_to_anthropic_messages(&resp);
+    assert_eq!(out.stop_reason.as_deref(), Some("tool_use"));
+    match &out.content[0] {
+        lumina::types::AnthropicOutputBlock::ToolUse { id, name, input } => {
+            assert_eq!(id, "call_1");
+            assert_eq!(name, "get_weather");
+            assert_eq!(input["city"], "Paris");
+        }
+        other => panic!("expected tool_use block, got {:?}", other),
+    }
+    let json_str = serde_json::to_string(&out).unwrap();
+    assert!(json_str.contains("\"type\":\"tool_use\""));
+}

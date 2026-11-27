@@ -27,23 +27,25 @@ pub async fn auth_middleware(
         return Ok(next.run(req).await);
     };
 
-    // Extract the Authorization header
-    let auth_header = req
+    // Extract the Authorization header. Anthropic SDK clients authenticate
+    // with `x-api-key` instead, so accept that as an equivalent form.
+    let auth_str = if let Some(value) = req
         .headers()
         .get(axum::http::header::AUTHORIZATION)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-
-    // Parse as a Bearer token
-    let auth_str = auth_header.to_str().map_err(|_| StatusCode::UNAUTHORIZED)?;
-
-    if !auth_str.starts_with("Bearer ") {
+        .and_then(|v| v.to_str().ok())
+    {
+        if !value.starts_with("Bearer ") {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        value["Bearer ".len()..].to_string()
+    } else if let Some(value) = req.headers().get("x-api-key").and_then(|v| v.to_str().ok()) {
+        value.to_string()
+    } else {
         return Err(StatusCode::UNAUTHORIZED);
-    }
-
-    let token = &auth_str["Bearer ".len()..];
+    };
 
     // Compare the token with the expected token
-    if token == expected_token {
+    if auth_str == *expected_token {
         Ok(next.run(req).await)
     } else {
         Err(StatusCode::UNAUTHORIZED)

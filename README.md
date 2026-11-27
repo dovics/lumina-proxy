@@ -186,7 +186,39 @@ routes:
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | `/v1/chat/completions` | Chat completions (streaming and non-streaming) |
+| POST | `/v1/responses` | OpenAI Responses API (streaming and non-streaming) |
+| POST | `/v1/messages` | Anthropic Messages API for Anthropic SDK clients (streaming and non-streaming) |
+| POST | `/v1/messages/count_tokens` | Anthropic token counting endpoint |
 | GET | `/v1/models` | List available models |
+
+### Using Anthropic SDKs
+
+Any Anthropic client (Anthropic Python/TS SDK, Claude Code, `curl`) can point at
+Lumina and use any model configured in `routes`: the request is translated to the
+internal OpenAI pipeline, routed per your `weight`/`enabled` rules, and the
+response (including SSE streaming and `tool_use` blocks) is translated back.
+
+```bash
+curl -s http://localhost:8080/v1/messages \
+  -H "x-api-key: $LUMINA_TOKEN" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "content-type: application/json" \
+  -d '{"model":"claude-3-5-sonnet","max_tokens":256,"messages":[{"role":"user","content":"Hi"}]}'
+```
+
+```python
+from anthropic import Anthropic
+
+client = Anthropic(base_url="http://localhost:8080", api_key="<lumina auth_token>")
+msg = client.messages.create(
+    model="claude-3-5-sonnet", max_tokens=256,
+    messages=[{"role": "user", "content": "Hi"}],
+)
+```
+
+`x-api-key: <auth_token>` is accepted anywhere `Authorization: Bearer <auth_token>`
+is accepted, so Anthropic clients authenticate the same way they would against
+api.anthropic.com.
 
 ### Admin Endpoints
 
@@ -231,10 +263,10 @@ No additional dependencies required. Uses native Win32 API. Defaults to Chinese 
 
 ```
 ┌─────────────────┐     ┌─────────────────┐
-│   Client App    │────▶│  Lumina Proxy   │
-│  (OpenAI API)   │     │   (Axum HTTP)   │
-└─────────────────┘     └────────┬────────┘
-                                 │
+│  Client App     │────▶│  Lumina Proxy   │
+│ (OpenAI or      │     │   (Axum HTTP)   │
+│  Anthropic SDK) │     └────────┬────────┘
+└─────────────────┘              │
          ┌───────────────────────┼───────────────────────┐
          ▼                       ▼                       ▼
 ┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐

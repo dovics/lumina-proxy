@@ -7,9 +7,11 @@
 //! - `non_streaming`: Non-streaming request handling
 //! - `streaming`: Streaming request handling
 //! - `responses_convert`: Responses API conversion utilities
+//! - `messages`: inbound Anthropic Messages API endpoints
 //! - `handlers`: HTTP handlers for proxy endpoints
 
 pub mod handlers;
+pub mod messages;
 pub mod non_streaming;
 pub mod responses_convert;
 pub mod state;
@@ -21,6 +23,7 @@ pub mod url;
 pub use handlers::{
     get_config_handler, models_handler, proxy_handler, reload_config_handler, responses_handler,
 };
+pub use messages::{count_tokens_handler, messages_handler};
 pub use non_streaming::handle_non_streaming;
 pub use state::ProxyState;
 pub use streaming::handle_streaming;
