@@ -1,0 +1,123 @@
+//! Server assembly: HTTP client construction, router wiring and the state that
+//! both share.
+//!
+//! This lives in the library rather than `main.rs` so integration tests can
+//! stand up the *real* router — with the real middleware, the real handlers and
+//! the real conversion layer — instead of re-implementing a lookalike. Several
+//! defects in this project's history (wrong auth headers, a struct serialising
+//! in the wrong case, an aggregation task that was never spawned) were invisible
+//! precisely because nothing ever ran the assembled server.
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use arc_swap::ArcSwap;
+use axum::Router;
+use axum::routing::{get, post};
+use tower_http::cors::{Any, CorsLayer};
+
+use crate::auth::auth_middleware;
+use crate::config::Config;
+use crate::proxy::{
+    ProxyState, count_tokens_handler, get_config_handler, messages_handler, models_handler,
+    proxy_handler, reload_config_handler, responses_handler,
+};
+use crate::stats::StatsWriter;
+
+/// Build the outbound `reqwest` client used for all upstream requests.
+///
+/// Applies the configured HTTP/HTTPS proxy. `NO_PROXY` is honoured by reqwest
+/// itself via the environment.
+pub fn build_client(config: &Config) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder();
+
+    if let Some(proxy_config) = &config.server.proxy {
+        if let Some(http_proxy) = &proxy_config.http {
+            builder = builder.proxy(reqwest::Proxy::http(http_proxy)?);
+        }
+        if let Some(https_proxy) = &proxy_config.https {
+            builder = builder.proxy(reqwest::Proxy::https(https_proxy)?);
+        }
+        // Bypass list: users set NO_PROXY; reqwest reads it automatically.
+    }
+
+    Ok(builder.build()?)
+}
+
+/// Create the statistics writer for a config snapshot, starting its aggregation
+/// task when statistics are enabled.
+///
+/// Returns `Ok(None)` when statistics are disabled. The aggregation task owns
+/// the periodic flush, so a writer without it silently buffers forever.
+pub async fn build_stats_writer(config: &Config) -> Result<Option<StatsWriter>> {
+    if !config.statistics.enabled {
+        return Ok(None);
+    }
+
+    let writer = StatsWriter::new(&config.statistics).await?;
+    writer.start_aggregation_task();
+    Ok(Some(writer))
+}
+
+/// Assemble the full `ProxyState` from a config snapshot.
+pub async fn build_state(
+    shared_config: Arc<ArcSwap<Config>>,
+    config_path: String,
+) -> Result<Arc<ProxyState>> {
+    let snapshot = shared_config.load();
+    let client = build_client(&snapshot)?;
+    let stats_writer = build_stats_writer(&snapshot).await?;
+
+    Ok(Arc::new(ProxyState {
+        config: shared_config,
+        config_path,
+        client,
+        stats_writer: Arc::new(ArcSwap::from_pointee(stats_writer)),
+    }))
+}
+
+/// Wire every route and middleware layer into a router.
+///
+/// Layer order matters: axum applies layers in reverse, so CORS is added after
+/// auth and therefore runs first — that is what lets an OPTIONS preflight
+/// through without a token.
+pub fn build_router(state: Arc<ProxyState>) -> Router {
+    let config = state.config.load();
+
+    let mut router = Router::new()
+        .route("/v1/chat/completions", post(proxy_handler))
+        .route("/v1/responses", post(responses_handler))
+        .route("/v1/messages", post(messages_handler))
+        .route("/v1/messages/count_tokens", post(count_tokens_handler))
+        .route("/v1/models", get(models_handler))
+        .route("/v1/admin/reload-config", post(reload_config_handler))
+        .route("/v1/admin/config", get(get_config_handler));
+
+    if config.server.auth_token.is_some() {
+        router = router.layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ));
+    }
+
+    if let Some(cors_config) = &config.server.cors
+        && cors_config.enabled
+    {
+        let mut cors = CorsLayer::new().allow_headers(Any).allow_methods(Any);
+
+        match &cors_config.origins {
+            Some(origins) if !origins.iter().any(|o| o == "*") => {
+                let origin_list: Vec<_> = origins
+                    .iter()
+                    .map(|s| s.parse().expect("Invalid origin URL"))
+                    .collect();
+                cors = cors.allow_origin(origin_list);
+            }
+            _ => cors = cors.allow_origin(Any),
+        }
+
+        router = router.layer(cors);
+    }
+
+    router.with_state(state)
+}

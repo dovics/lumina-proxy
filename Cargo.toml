@@ -37,3 +37,13 @@ tray-icon = { version = "0.15", optional = true }
 tao = { version = "0.28", optional = true }
 hyper = "1.9.0"
 hyper-util = { version = "0.1.20", features = ["tokio"] }
+
+[dev-dependencies]
+# Integration tests stand up the real router (see src/server.rs) and drive it
+# against a mock upstream, so defects in wiring, middleware and wire formats are
+# caught rather than only struct-level conversions.
+axum = { version = "0.7", features = ["macros"] }
+tokio = { version = "1.0", features = ["full"] }
+reqwest = { version = "0.12", features = ["stream", "json", "rustls-tls"], default-features = false }
+serde_json = "1.0"
+serde_yaml = "0.9"

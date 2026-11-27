@@ -198,6 +198,22 @@ pub async fn handle_non_streaming(
         }
     };
 
+    // Prefer the upstream's own token accounting: for every non-OpenAI provider
+    // the response carries real prompt tokens, and for OpenAI it is authoritative.
+    // The local tiktoken estimate is only a fallback for providers that report
+    // nothing (and it disagreed with the upstream by 10x in testing).
+    let reported = &openai_resp.usage;
+    let prompt_tokens = if reported.prompt_tokens > 0 {
+        reported.prompt_tokens as usize
+    } else {
+        prompt_tokens
+    };
+    let completion_tokens = if reported.completion_tokens > 0 {
+        reported.completion_tokens as usize
+    } else {
+        completion_tokens
+    };
+
     let total_tokens = prompt_tokens + completion_tokens;
     let duration_ms = start_time.elapsed().as_millis() as u64;
 

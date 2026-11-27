@@ -34,8 +34,32 @@ async fn aggregation_task_actually_writes_the_stats_file() {
         aggregation_interval_secs: Some(1),
     };
 
-    let writer = StatsWriter::new(&config).await.unwrap();
-    writer.start_aggregation_task();
+    // Go through the *server's* construction path, not StatsWriter directly:
+    // the defect being locked down is that the server never started the task.
+    let cfg = lumina::config::Config {
+        server: lumina::config::ServerConfig {
+            port: 18080,
+            host: "127.0.0.1".to_string(),
+            auth_token: None,
+            proxy: None,
+            cors: None,
+        },
+        http_forward_proxy: None,
+        logging: lumina::config::LoggingConfig {
+            level: "warn".to_string(),
+            console: false,
+            file: None,
+        },
+        statistics: config.clone(),
+        routes: vec![],
+        version: 1,
+        loaded_at: chrono::Utc::now(),
+    };
+
+    let writer = lumina::server::build_stats_writer(&cfg)
+        .await
+        .unwrap()
+        .expect("statistics are enabled, so a writer must be built");
 
     writer
         .write_metric(RequestMetrics {

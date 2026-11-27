@@ -104,10 +104,12 @@
 
 ## 3. P1 — 兼容性（v0.4.0 主线）
 
-### 3.1 端到端测试基建（其它兼容性工作的前置）
-- **现状**：`tests/` 全是纯函数单测（config 13、conversion 26、http_proxy 8、messages 3、tray 3），**没有一条**起服务打 mock 上游的集成测试；`Cargo.toml` 无 `wiremock`/`axum` dev-dependency。
-- **方案**：加 `wiremock`（或本地 axum mock）dev-dep，覆盖矩阵：5 provider × {stream, non-stream} × {200, 429, 5xx, HTML 错误页}，以及三套入站协议的等价性。
-- **验收**：新增 `tests/e2e/`，CI 里以 `cargo test` 全集跑通；后续每个 P0/P1 修复都必须带一条 e2e。
+### 3.1 端到端测试基建 ✅ 已done（2026-11-27）
+- **做了**：路由与状态组装从 `main.rs` 抽到 `src/server.rs`（`build_client` / `build_state` / `build_router`），集成测试因此能起**真实** router。
+- **harness**（`tests/common/mod.rs`）：`MockUpstream` 按各 provider 真实 wire 格式应答并**记录每个请求**（路径/header/body），`TestServer` 起 Lumina 真实实例。记录功能是关键——只有它能断言"发给上游的鉴权头/URL 对不对"。
+- **覆盖**：5 provider × {stream, non-stream}、三套入站协议等价性、鉴权四态、错误传播（404/5xx/HTML 假 200）、`/v1/models` 去重、加权路由分布、`enabled:false` 摘流、热重载生效、非法配置保留旧配置、统计落盘。共 19 条。
+- **反向验证**：把 v0.2.0 修的 4 个 bug 逐个重新注入，确认测试各自失败——这套基建不是摆设。
+- **顺带抓到 1 个新 bug**：非流式统计用本地 tiktoken 估算 prompt tokens（记为 1），而响应体里上游真实值是 11。已改为优先用上游 `usage`。
 
 ### 3.2 流式 usage 语义不符合 OpenAI 规范
 - **现状**：`streaming.rs:416` 只在**第一个** chunk 里塞 `usage`，且 `completion_tokens: 0`；结尾只发 `data: [DONE]`。客户端传 `stream_options.include_usage` 会被直接丢弃（`OpenAIChatRequest` 无该字段）。
