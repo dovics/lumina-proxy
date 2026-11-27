@@ -21,7 +21,8 @@
 | CORS、出站 HTTP(S) 代理、日志控制台/文件双输出、托盘（Win/mac/Linux，headless 自动降级） | 已上线 | `src/main.rs`、`src/logging.rs`、`src/tray.rs` |
 | 跨平台 CI + Arch 构建 + 一键 systemd 安装脚本 | 已上线 | `.github/workflows/`、`install.sh` |
 
-**当务之急（不用写代码）**：本地 `main` 领先 `origin/main` 2 个 commit（Anthropic Messages + Claude Code 文档），且 `v0.2.0` 该打了——现在所有 release 都还挂在 `v0.1.0` 的标签上。
+**已完成（2026-11-27，`v0.2.0`）**：pending commit 已推送、版本已切 `v0.2.0` 并打 tag，§1 的 P0 全部修完并通过端到端验证。
+修的过程中 e2e 又抓出 2 个 roadmap 原本没记录的严重缺陷，见下方「§1.4 / §1.5」。
 
 ---
 
@@ -54,6 +55,21 @@
   该路径的流量在 `stats.jsonl` 里完全消失（`grep RequestMetrics` 在该区间为 0）。
 - **方案**：流式路径用与 `streaming.rs` 相同的 `IncrementalTokenCounter` 包装；非流式直接取 `usage`。
 - **验收**：该分支的请求能在 `stats.jsonl` 中出现对应行。
+
+---
+
+### 1.4 Gemini 全部结构体说 snake_case，而 API 是 camelCase ✅ 已修
+- **现状**：`src/types.rs` 的 11 个 Gemini 结构体无 `rename_all`，`generationConfig` / `functionDeclarations` / `usageMetadata` / `finishReason` 全部解析不到 → 请求发出 Gemini 不认的字段，响应 token 恒为 0。
+- **修复**：全部加 `#[serde(rename_all = "camelCase")]`；usage/candidates 字段改为容错解析（`#[serde(default)]`，安全过滤回复没有 usageMetadata）。
+- **测试**：`tests/wire_format_tests.rs` 用真实 Gemini 载荷断言，并反向断言 snake_case 不得泄漏。
+
+### 1.5 统计功能整体是死的 ✅ 已修
+- **现状**：`StatsWriter::start_aggregation_task()` 定义了但**从未被调用**，`stats.jsonl` 永远不会生成——prd 里的"统计持久化"从来没有真正跑起来过。
+- **修复**：`main.rs` 启动时调用，`reload_config_handler` 在热重载启用统计时也调用。
+- **测试**：`tests/regression_tests.rs` 端到端等一次 flush 后断言文件内容。
+
+### 1.6 配置校验缺口 ✅ 已修
+- 无任何 endpoint（`url`/`base_url` 都缺）的 route、`weight: 0` 的 route，过去能加载成功、首个请求才 500；现在 `validate()` 直接拒绝。
 
 ---
 
@@ -180,7 +196,7 @@
 
 | 阶段 | 内容 | 出口标准 |
 |---|---|---|
-| **S0（1-2 天）** | 推 2 个 pending commit；切 `v0.2.0`；修 §1.1 / §1.2 / §1.3 三个 bug | 三个 provider 各有一次真实端点成功请求；clippy/test/fmt 全绿 |
+| **S0 ✅ 已完成** | 推 pending commit；切 `v0.2.0` 并打 tag；修 §1.1–§1.6 六个缺陷 | 五个端点路径（含 anthropic 入站与 native responses 双模式）端到端验证通过；统计三行落盘；clippy/test/fmt 全绿 |
 | **S1（v0.3.0）** | §3.1 e2e 基建 → §2.1 故障转移 → §2.2 超时 → §2.3 models 并发缓存 → §2.4/2.5 | 压测无挂死；failover 有 e2e 覆盖 |
 | **S2（v0.4.0）** | §3.2 usage 规范 → §3.3 参数补齐 → §3.4 多模态 → §3.5 Anthropic 补齐 → §3.6 embeddings | OpenAI/Anthropic 官方 SDK 直连无感 |
 | **S3（v0.5.0）** | §4.1 metrics → §4.3 request id → §4.5/4.6 热重载与日志诚实性 → §5 分发 | Grafana 面板可查；ARM 有产物 |
@@ -193,3 +209,4 @@
 - `auth.rs:48` token 用 `==` 比较，非恒定时间（本地代理风险低，多租户时随 §6 一起换 `subtle`）。
 - `default_max_files` / `max_size_mb` 等配置项在 `validate()` 里没有交叉校验（如 `rotation: size` 但 `max_size_mb` 为空）。
 - `prd.md` 第 5 节勾选框与第 4.4 节配置示例都已过期（示例里还是 `statistics.file_path`，代码是 `stats_file`），文档需要与实现对齐一次。
+- **测试策略的教训**：旧测试全在 Rust 里构造结构体，因此「字段名与 wire 格式不一致」「任务从未被 spawn」这类缺陷永远测不出来。v0.3.0 的 e2e 基建（§3.1）优先级应高于其它兼容性工作。
