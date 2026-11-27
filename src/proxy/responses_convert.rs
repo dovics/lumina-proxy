@@ -493,10 +493,7 @@ pub async fn fetch_upstream_model_info(
     created: u64,
 ) -> OpenAIModel {
     if let Some(models_url) = build_models_url(route) {
-        let mut request = client.get(&models_url);
-        if let Some(api_key) = &route.api_key {
-            request = request.header("Authorization", format!("Bearer {}", api_key));
-        }
+        let request = crate::proxy::auth_headers::apply_auth(client.get(&models_url), route);
         match request
             .timeout(std::time::Duration::from_secs(5))
             .send()
@@ -542,5 +539,225 @@ pub async fn fetch_upstream_model_info(
         root: Some(route.upstream_model().to_string()),
         parent: None,
         max_model_len: None,
+    }
+}
+
+// =============================================================================
+// Native Responses passthrough instrumentation
+// =============================================================================
+
+/// Cumulative usage observed on a native Responses SSE stream.
+#[derive(Debug, Clone, Default)]
+struct NativeUsage {
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+}
+
+/// Wrap a natively-forwarded Responses API SSE body so the passthrough path
+/// is not invisible in statistics.
+///
+/// Bytes are forwarded untouched (no latency added); a copy of every `data:`
+/// line is scanned to accumulate output tokens and to pick up the upstream's
+/// own `usage` from `response.completed`. A metric is written when the stream
+/// ends, mirroring what the converted chat path records.
+pub fn instrument_native_responses_sse<S>(
+    stream: S,
+    state: std::sync::Arc<crate::proxy::ProxyState>,
+    model: String,
+    provider: String,
+    upstream: String,
+    prompt_tokens: u32,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>>
+where
+    S: futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+{
+    let start = std::time::Instant::now();
+    let state_holder = state;
+    let counter = std::sync::Arc::new(crate::token_counter::IncrementalTokenCounter::new());
+
+    let initial = (
+        Box::pin(stream),
+        String::new(),
+        counter,
+        NativeUsage::default(),
+        model,
+        provider,
+        upstream,
+        prompt_tokens,
+        state_holder,
+        start,
+        false,
+    );
+
+    futures_util::stream::unfold(
+        initial,
+        |(
+            mut stream,
+            mut buffer,
+            counter,
+            mut usage,
+            model,
+            provider,
+            upstream,
+            prompt_tokens,
+            state,
+            start,
+            finished,
+        )| async move {
+            if finished {
+                return None;
+            }
+
+            match stream.next().await {
+                Some(Ok(bytes)) => {
+                    // Inspect a copy of the payload; the client gets the original bytes.
+                    buffer.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(pos) = buffer.find('\n') {
+                        let line = buffer[..pos].trim().to_string();
+                        buffer.replace_range(..pos + 1, "");
+
+                        let Some(data) = line.strip_prefix("data: ") else {
+                            continue;
+                        };
+                        if data.trim() == "[DONE]" {
+                            continue;
+                        }
+                        let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
+                            continue;
+                        };
+
+                        match value.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                            "response.output_text.delta" => {
+                                if let Some(delta) = value.get("delta").and_then(|d| d.as_str()) {
+                                    counter.add_delta(delta);
+                                }
+                            }
+                            "response.function_call_arguments.delta" => {
+                                if let Some(delta) = value.get("delta").and_then(|d| d.as_str()) {
+                                    counter.add_delta(delta);
+                                }
+                            }
+                            "response.completed" | "response.incomplete" => {
+                                if let Some(u) = value.get("response").and_then(|r| r.get("usage"))
+                                {
+                                    usage.input_tokens = u
+                                        .get("input_tokens")
+                                        .and_then(|v| v.as_u64())
+                                        .map(|v| v as u32)
+                                        .or(usage.input_tokens);
+                                    usage.output_tokens = u
+                                        .get("output_tokens")
+                                        .and_then(|v| v.as_u64())
+                                        .map(|v| v as u32)
+                                        .or(usage.output_tokens);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    Some((
+                        Ok(bytes),
+                        (
+                            stream,
+                            buffer,
+                            counter,
+                            usage,
+                            model,
+                            provider,
+                            upstream,
+                            prompt_tokens,
+                            state,
+                            start,
+                            false,
+                        ),
+                    ))
+                }
+                Some(Err(e)) => {
+                    record_native_metric(
+                        &state,
+                        &model,
+                        &provider,
+                        &upstream,
+                        prompt_tokens,
+                        counter.total() as u32,
+                        start.elapsed().as_millis() as u64,
+                        "error",
+                    )
+                    .await;
+                    Some((
+                        Err(e),
+                        (
+                            stream,
+                            buffer,
+                            counter,
+                            usage,
+                            model,
+                            provider,
+                            upstream,
+                            prompt_tokens,
+                            state,
+                            start,
+                            true,
+                        ),
+                    ))
+                }
+                None => {
+                    // Upstream usage wins when present; otherwise fall back to our counter.
+                    let completion = usage.output_tokens.unwrap_or(counter.total() as u32);
+                    record_native_metric(
+                        &state,
+                        &model,
+                        &provider,
+                        &upstream,
+                        usage.input_tokens.unwrap_or(prompt_tokens),
+                        completion,
+                        start.elapsed().as_millis() as u64,
+                        "success",
+                    )
+                    .await;
+                    None
+                }
+            }
+        },
+    )
+}
+
+/// Record one metric for a natively-forwarded Responses request.
+#[allow(clippy::too_many_arguments)]
+async fn record_native_metric(
+    state: &crate::proxy::ProxyState,
+    model: &str,
+    provider: &str,
+    upstream: &str,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    duration_ms: u64,
+    status: &str,
+) {
+    let writer = state.stats_writer.load();
+    let Some(writer) = writer.as_ref() else {
+        return;
+    };
+    let metric = crate::stats::RequestMetrics {
+        model: model.to_string(),
+        provider: provider.to_string(),
+        upstream: upstream.to_string(),
+        prompt_tokens: prompt_tokens as u64,
+        completion_tokens: completion_tokens as u64,
+        duration_ms,
+        ttft_ms: None,
+        tpot_ms: if completion_tokens > 0 {
+            Some(duration_ms as f64 / completion_tokens as f64)
+        } else {
+            None
+        },
+        status: status.to_string(),
+    };
+    if let Err(e) = writer.write_metric(metric).await {
+        tracing::warn!(
+            "Failed to write statistics for native Responses passthrough: {}",
+            e
+        );
     }
 }

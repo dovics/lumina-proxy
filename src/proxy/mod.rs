@@ -10,6 +10,7 @@
 //! - `messages`: inbound Anthropic Messages API endpoints
 //! - `handlers`: HTTP handlers for proxy endpoints
 
+pub mod auth_headers;
 pub mod handlers;
 pub mod messages;
 pub mod non_streaming;
@@ -20,6 +21,7 @@ pub mod tools;
 pub mod url;
 
 // Re-export commonly used items
+pub use auth_headers::{apply_auth, auth_headers};
 pub use handlers::{
     get_config_handler, models_handler, proxy_handler, reload_config_handler, responses_handler,
 };

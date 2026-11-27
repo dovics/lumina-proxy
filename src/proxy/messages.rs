@@ -128,7 +128,11 @@ pub async fn messages_handler(State(state): State<Arc<ProxyState>>, bytes: Bytes
         "Routed Anthropic Messages request to weighted upstream"
     );
 
-    let backend_url = match build_backend_url(route, &model) {
+    let mut chat_req = convert_anthropic_messages_to_chat(&req);
+    let is_streaming = req.stream.unwrap_or(false);
+    chat_req.stream = Some(is_streaming);
+
+    let backend_url = match build_backend_url(route, &model, is_streaming) {
         Ok(url) => url,
         Err(e) => {
             tracing::warn!(model = %model, error = %e, "Failed to build backend URL");
@@ -139,10 +143,6 @@ pub async fn messages_handler(State(state): State<Arc<ProxyState>>, bytes: Bytes
             );
         }
     };
-
-    let mut chat_req = convert_anthropic_messages_to_chat(&req);
-    let is_streaming = req.stream.unwrap_or(false);
-    chat_req.stream = Some(is_streaming);
 
     if is_streaming {
         let prompt_tokens = count_prompt_tokens(&chat_req) as u32;

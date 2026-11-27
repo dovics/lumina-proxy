@@ -206,7 +206,10 @@ async fn run_server_with_shared_config(
     let stats_writer = if config.statistics.enabled {
         match StatsWriter::new(&config.statistics).await {
             Ok(writer) => {
-                tracing::debug!("Stats writer created successfully");
+                // The aggregation task owns the periodic flush; without it the
+                // buffer is filled forever and stats.jsonl is never written.
+                writer.start_aggregation_task();
+                tracing::debug!("Stats writer created and aggregation task started");
                 Some(writer)
             }
             Err(e) => {

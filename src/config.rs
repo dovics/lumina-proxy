@@ -301,6 +301,36 @@ impl Config {
                     route.model_name
                 ));
             }
+
+            // A route with no reachable endpoint fails on the first request
+            // instead of at load time, which turns a config typo into a 500
+            // minutes later. Catch it here.
+            let has_base_url = route
+                .base_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_url = route.url.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let endpoints_ok = match route.provider_type {
+                // These build their path from base_url and cannot work without it.
+                ProviderType::Ollama | ProviderType::Anthropic | ProviderType::Gemini => {
+                    has_base_url
+                }
+                ProviderType::OpenAi | ProviderType::OpenAiCompatible => has_base_url || has_url,
+            };
+            if !endpoints_ok {
+                return Err(match route.provider_type {
+                    ProviderType::Ollama | ProviderType::Anthropic | ProviderType::Gemini => {
+                        format!(
+                            "{:?} route for model '{}' requires base_url",
+                            route.provider_type, route.model_name
+                        )
+                    }
+                    _ => format!(
+                        "Route for model '{}' requires either url or base_url",
+                        route.model_name
+                    ),
+                });
+            }
         }
 
         // Validate logging level

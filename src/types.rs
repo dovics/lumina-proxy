@@ -556,7 +556,13 @@ pub enum AnthropicOutputBlock {
 // =============================================================================
 
 /// Gemini function declaration for tools
+///
+/// The Gemini API speaks camelCase on the wire. Every Gemini struct used to
+/// declare snake_case field names, so `generationConfig`, `functionDeclarations`,
+/// `usageMetadata` and `finishReason` all failed to deserialize and were
+/// silently dropped - which is why Gemini usage always came back as 0.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GeminiFunctionDeclaration {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -567,12 +573,14 @@ pub struct GeminiFunctionDeclaration {
 
 /// Gemini tool definition
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GeminiTool {
     pub function_declarations: Vec<GeminiFunctionDeclaration>,
 }
 
 /// Gemini function response for tool results
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GeminiFunctionResponse {
     pub name: String,
     pub response: String,
@@ -580,6 +588,7 @@ pub struct GeminiFunctionResponse {
 
 /// Gemini generate content request (for chat)
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GeminiChatRequest {
     pub contents: Vec<GeminiContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -590,6 +599,7 @@ pub struct GeminiChatRequest {
 
 /// Content block for Gemini
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GeminiContent {
     pub role: String,
     pub parts: Vec<GeminiPart>,
@@ -597,6 +607,7 @@ pub struct GeminiContent {
 
 /// Content part for Gemini
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GeminiPart {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -606,20 +617,23 @@ pub struct GeminiPart {
 
 /// Generation configuration for Gemini
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GeminiGenerationConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none", rename = "top_p")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none", rename = "maxOutputTokens")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none", rename = "stopSequences")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_sequences: Option<Vec<String>>,
 }
 
 /// Gemini chat completion response (non-streaming)
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GeminiChatResponse {
+    #[serde(default)]
     pub candidates: Vec<GeminiCandidate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage_metadata: Option<GeminiUsageMetadata>,
@@ -627,23 +641,33 @@ pub struct GeminiChatResponse {
 
 /// Gemini candidate response
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GeminiCandidate {
     pub content: GeminiContent,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
 }
 
-/// Usage metadata for Gemini
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Usage metadata for Gemini.
+///
+/// `candidatesTokenCount` is absent on thoughts-only or blocked replies, and
+/// `promptTokenCount` can be missing on cached prompts, so both are optional.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct GeminiUsageMetadata {
+    #[serde(default)]
     pub prompt_token_count: u32,
+    #[serde(default)]
     pub candidates_token_count: u32,
+    #[serde(default)]
     pub total_token_count: u32,
 }
 
 /// Gemini streaming response chunk
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GeminiStreamChunk {
+    #[serde(default)]
     pub candidates: Vec<GeminiCandidate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage_metadata: Option<GeminiUsageMetadata>,

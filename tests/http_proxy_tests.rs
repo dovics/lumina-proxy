@@ -129,6 +129,7 @@ statistics:
 routes:
   - model_name: "test-model"
     provider_type: "openai"
+    base_url: "https://api.example.com"
     api_key: "sk-test"
     enabled: true
 "#;
@@ -168,6 +169,7 @@ statistics:
 routes:
   - model_name: "test-model"
     provider_type: "openai"
+    base_url: "https://api.example.com"
     api_key: "sk-test"
     enabled: true
 "#;
@@ -195,6 +197,7 @@ statistics:
 routes:
   - model_name: "test-model"
     provider_type: "openai"
+    base_url: "https://api.example.com"
     api_key: "sk-test"
     enabled: true
 "#;
@@ -222,6 +225,7 @@ statistics:
 routes:
   - model_name: "test-model"
     provider_type: "openai"
+    base_url: "https://api.example.com"
     api_key: "sk-test"
     enabled: true
 "#;
@@ -249,6 +253,7 @@ statistics:
 routes:
   - model_name: "test-model"
     provider_type: "openai"
+    base_url: "https://api.example.com"
     api_key: "sk-test"
     enabled: true
 "#;
@@ -277,6 +282,7 @@ statistics:
 routes:
   - model_name: "test-model"
     provider_type: "openai"
+    base_url: "https://api.example.com"
     api_key: "sk-test"
     enabled: true
 "#;
@@ -305,6 +311,7 @@ statistics:
 routes:
   - model_name: "test-model"
     provider_type: "openai"
+    base_url: "https://api.example.com"
     api_key: "sk-test"
     enabled: true
 "#;
@@ -332,6 +339,7 @@ statistics:
 routes:
   - model_name: "test-model"
     provider_type: "openai"
+    base_url: "https://api.example.com"
     api_key: "sk-test"
     enabled: true
 "#;

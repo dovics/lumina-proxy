@@ -7,7 +7,7 @@ use super::streaming::handle_streaming;
 use super::url::{build_backend_url, build_backend_url_for_endpoint};
 use crate::config::Config;
 use crate::convert::{convert_chat_to_responses, convert_responses_to_chat};
-use crate::stats::StatsWriter;
+use crate::stats::{RequestMetrics, StatsWriter};
 use crate::token_counter::count_prompt_tokens;
 use crate::types::*;
 use axum::{
@@ -21,7 +21,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::json;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 // =============================================================================
 // Main Axum Handler
@@ -84,7 +84,9 @@ pub async fn proxy_handler(
         "Routed request to weighted upstream"
     );
 
-    let backend_url = match build_backend_url(route, &model) {
+    let is_streaming = req.stream.unwrap_or(false);
+
+    let backend_url = match build_backend_url(route, &model, is_streaming) {
         Ok(url) => url,
         Err(e) => {
             tracing::warn!(model = %model, error = %e, "Failed to build backend URL");
@@ -95,8 +97,6 @@ pub async fn proxy_handler(
                 .into_response();
         }
     };
-
-    let is_streaming = req.stream.unwrap_or(false);
 
     if is_streaming {
         match handle_streaming(&state, req, route, backend_url).await {
@@ -205,7 +205,7 @@ pub async fn responses_handler(
 
     if use_native_responses {
         tracing::debug!("Taking use_native_responses=TRUE branch");
-        let backend_url = match build_backend_url_for_endpoint(route, &model, true) {
+        let backend_url = match build_backend_url_for_endpoint(route, &model, true, is_streaming) {
             Ok(url) => url,
             Err(e) => {
                 tracing::warn!(model = %model, error = %e, "Failed to build backend URL for responses API");
@@ -247,12 +247,16 @@ pub async fn responses_handler(
             body_str.to_string()
         };
 
-        let mut request_builder = state.client.post(&backend_url);
-        if let Some(api_key) = &route.api_key {
-            request_builder =
-                request_builder.header("Authorization", format!("Bearer {}", api_key));
-        }
-        request_builder = request_builder.header("Content-Type", "application/json");
+        let request_builder =
+            crate::proxy::auth_headers::apply_auth(state.client.post(&backend_url), route);
+        let request_builder = request_builder.header("Content-Type", "application/json");
+
+        // Estimates for statistics: the native passthrough branch used to record
+        // nothing at all, so its traffic vanished from stats.jsonl.
+        let prompt_tokens = count_prompt_tokens(&convert_responses_to_chat(&req)) as u32;
+        let provider_label = format!("{:?}", route.provider_type).to_lowercase();
+        let upstream_label = route.upstream_label().to_string();
+        let stats_model = model.clone();
 
         if is_streaming {
             let response = request_builder.body(request_body.into_bytes()).send().await;
@@ -270,12 +274,19 @@ pub async fn responses_handler(
                     headers.insert("Cache-Control", "no-cache".parse().unwrap());
                     headers.insert("Connection", "keep-alive".parse().unwrap());
 
-                    let body = Body::from_stream(
-                        resp.bytes_stream()
-                            .map(|result| result.map_err(std::io::Error::other)),
+                    let upstream_stream = resp
+                        .bytes_stream()
+                        .map(|result| result.map_err(std::io::Error::other));
+                    let instrumented = super::responses_convert::instrument_native_responses_sse(
+                        upstream_stream,
+                        state.clone(),
+                        stats_model,
+                        provider_label,
+                        upstream_label,
+                        prompt_tokens,
                     );
 
-                    (headers, body).into_response()
+                    (headers, Body::from_stream(instrumented)).into_response()
                 }
                 Ok(resp) => {
                     let status = resp.status();
@@ -296,11 +307,51 @@ pub async fn responses_handler(
             }
         } else {
             let response = request_builder.body(request_body.into_bytes()).send().await;
+            let started = Instant::now();
 
             match response {
                 Ok(resp) if resp.status().is_success() => {
                     match resp.json::<serde_json::Value>().await {
-                        Ok(json_body) => (StatusCode::OK, Json(json_body)).into_response(),
+                        Ok(json_body) => {
+                            // Native Responses non-streaming carries its own usage block.
+                            let usage = json_body.get("usage");
+                            let prompt_tokens = usage
+                                .and_then(|u| u.get("input_tokens"))
+                                .and_then(|v| v.as_u64())
+                                .map(|v| v as u32)
+                                .unwrap_or(prompt_tokens);
+                            let completion_tokens = usage
+                                .and_then(|u| u.get("output_tokens"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as u32;
+
+                            if let Some(writer) = state.stats_writer.load().as_ref() {
+                                let duration_ms = started.elapsed().as_millis() as u64;
+                                let metric = RequestMetrics {
+                                    model: stats_model.clone(),
+                                    provider: provider_label.clone(),
+                                    upstream: upstream_label.clone(),
+                                    prompt_tokens: prompt_tokens as u64,
+                                    completion_tokens: completion_tokens as u64,
+                                    duration_ms,
+                                    ttft_ms: None,
+                                    tpot_ms: if completion_tokens > 0 {
+                                        Some(duration_ms as f64 / completion_tokens as f64)
+                                    } else {
+                                        None
+                                    },
+                                    status: "success".to_string(),
+                                };
+                                if let Err(e) = writer.write_metric(metric).await {
+                                    tracing::warn!(
+                                        "Failed to write statistics for native Responses passthrough: {}",
+                                        e
+                                    );
+                                }
+                            }
+
+                            (StatusCode::OK, Json(json_body)).into_response()
+                        }
                         Err(e) => (
                             StatusCode::INTERNAL_SERVER_ERROR,
                             Json(json!({ "error": format!("Failed to parse backend response: {}", e) }))
@@ -327,7 +378,7 @@ pub async fn responses_handler(
         }
     } else {
         tracing::debug!("Taking use_native_responses=FALSE branch");
-        let backend_url = match build_backend_url(route, &model) {
+        let backend_url = match build_backend_url(route, &model, is_streaming) {
             Ok(url) => url,
             Err(e) => {
                 tracing::warn!(model = %model, error = %e, "Failed to build backend URL for non-streaming");
@@ -469,6 +520,7 @@ pub async fn reload_config_handler(State(state): State<Arc<ProxyState>>) -> impl
         if new_config.statistics.enabled {
             match StatsWriter::new(&new_config.statistics).await {
                 Ok(new_stats_writer) => {
+                    new_stats_writer.start_aggregation_task();
                     state.stats_writer.store(Arc::new(Some(new_stats_writer)));
                     tracing::info!("Statistics enabled during config reload");
                 }

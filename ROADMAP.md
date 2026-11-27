@@ -1,0 +1,195 @@
+# Lumina-Proxy Roadmap
+
+> 基线：`main` @ d4dba4c（2026-11-27）。本文档基于对 `src/`、`tests/`、CI、`install.sh`、`prd.md` 的实际核对编写，
+> 每条都标注了现状证据与涉及文件，不写"想象中的需求"。
+
+---
+
+## 0. 先看清家底：已经做完的（不用再排期）
+
+`prd.md` 第 5 节的勾选框已过期，实际能力远多于其中记录：
+
+| 能力 | 状态 | 位置 |
+|---|---|---|
+| 五类 provider（openai / ollama / anthropic / gemini / openai-compatible）双向转换 + 流式逐块转换 | 已上线 | `src/convert.rs`、`src/proxy/streaming.rs`、`src/proxy/non_streaming.rs` |
+| 加权多 upstream 路由（同 model_name 多条 route，`weight` 加权随机，`enabled:false` 摘流，`upstream_model` 别名） | 已上线 | `src/config.rs`（`pick_backend_for_model` / `select_weighted_backend`） |
+| 三套入站协议：Chat Completions、Responses API、Anthropic Messages（含 SSE 与 tool_use 转换） | 已上线 | `src/proxy/handlers.rs`、`src/proxy/messages.rs`、`src/proxy/responses_convert.rs` |
+| 鉴权：`Authorization: Bearer` + `x-api-key` 双形式 | 已上线 | `src/auth.rs` |
+| 热重载（ArcSwap）+ 配置校验失败保留旧配置 + 变更需重启项告警 | 已上线 | `src/proxy/handlers.rs:reload_config_handler` |
+| 聚合统计（p50/p95/p99、TTFT、TPOT，按 model+provider+upstream，JSONL） | 已上线 | `src/stats.rs` |
+| 独立 HTTP 正向代理（CONNECT 隧道、端口白/黑名单、Proxy-Authorization、并发上限） | 已上线 | `src/http_proxy/` |
+| CORS、出站 HTTP(S) 代理、日志控制台/文件双输出、托盘（Win/mac/Linux，headless 自动降级） | 已上线 | `src/main.rs`、`src/logging.rs`、`src/tray.rs` |
+| 跨平台 CI + Arch 构建 + 一键 systemd 安装脚本 | 已上线 | `.github/workflows/`、`install.sh` |
+
+**当务之急（不用写代码）**：本地 `main` 领先 `origin/main` 2 个 commit（Anthropic Messages + Claude Code 文档），且 `v0.2.0` 该打了——现在所有 release 都还挂在 `v0.1.0` 的标签上。
+
+---
+
+## 1. P0 — 真 bug：功能"看起来支持，实际走不通"
+
+这三条是**配置能写、日志能起、请求必然失败**的坑，优先于一切新功能。
+
+### 1.1 `provider_type: anthropic` / `gemini` 上游鉴权 header 错误
+
+- **现状**：所有出站请求统一写 `Authorization: Bearer <key>`
+  （`src/proxy/non_streaming.rs:35`、`src/proxy/streaming.rs:119`、`src/proxy/handlers.rs:253`、`src/proxy/responses_convert.rs:498`）。
+  Anthropic 官方要求 `x-api-key` + `anthropic-version`；Gemini 要求 `x-goog-api-key`（或 `?key=`）。直连官方端点必 401。
+- **方案**：抽 `fn auth_headers(route) -> Vec<(HeaderName, String)>`，按 `ProviderType` 分派；
+  Anthropic 补 `anthropic-version: 2023-06-01`，Gemini 用 `x-goog-api-key`。四处调用点全部替换。
+- **涉及**：`src/convert.rs` 或新建 `src/proxy/auth_headers.rs`、上述 4 个文件。
+- **验收**：新增单测断言各 provider 的出站 header 组合；对官方 Anthropic/Gemini 端点各跑一次真实请求。
+
+### 1.2 Gemini 非流式请求打到了 SSE 端点
+
+- **现状**：`build_backend_url`（`src/proxy/url.rs:42`）对 Gemini **永远**返回
+  `/v1beta/models/{model}:streamGenerateContent?alt=sse`，而 `handle_non_streaming`
+  （`src/proxy/non_streaming.rs:147`）拿到后直接 `response.json()` 解析 → SSE 正文必然解析失败 → 502。
+- **方案**：URL 构建增加 `stream` 维度，非流式走 `:generateContent`；或按 `gemini generateContent` 单独分支。
+- **涉及**：`src/proxy/url.rs`、`src/proxy/handlers.rs`、`src/proxy/messages.rs`、`src/proxy/non_streaming.rs`。
+- **验收**：本地起一个 mock Gemini SSE/JSON 双端点，跑通 stream/non-stream 两条路径（见 3.1 的测试基建）。
+
+### 1.3 `use_native_responses` 分支完全不写统计
+
+- **现状**：`src/proxy/handlers.rs:206-325` 直通 Responses 时既不累计 token 也不 `write_metric`，
+  该路径的流量在 `stats.jsonl` 里完全消失（`grep RequestMetrics` 在该区间为 0）。
+- **方案**：流式路径用与 `streaming.rs` 相同的 `IncrementalTokenCounter` 包装；非流式直接取 `usage`。
+- **验收**：该分支的请求能在 `stats.jsonl` 中出现对应行。
+
+---
+
+## 2. P1 — 可靠性（v0.3.0 主线）
+
+### 2.1 上游失败没有故障转移
+- **现状**：`weight` 只在**选择时**生效，选中的 upstream 返回 429/5xx/连接失败就直接透传给客户端，不会换下一个候选。PRD v0.2 明确列了"请求重试 / 故障转移"，目前是空的。
+- **方案**：`pick_backend_for_model` → `ordered_candidates`（按权重洗牌），对**幂等失败**（连接错误、429、502/503/504，且响应未开始流出）最多重试 N 次；流式一旦开始吐字节则不再重试。
+- **配置**：route 级 `max_retries`（默认 0，保持现有行为）+ 全局 `retry_on_status`。
+- **验收**：mock 上游 A 返 503、B 返 200，断言请求最终成功且 stats 记到 B、上游 A 计入 `error_count`。
+
+### 2.2 客户端超时策略缺失
+- **现状**：`reqwest::Client::builder()`（`src/main.rs:163`）没有 `timeout` / `connect_timeout` / `pool_idle_timeout`；上游 hang 住会永久占连接。
+- **方案**：`connect_timeout` 10s（可配）、`read_timeout`（首选 tokio 层 idle guard，避免长流被误杀）；流式加 SSE 心跳（`: ping`）防止中间代理断连。
+- **验收**：mock 上游不回包，10s 内返回 504 而非挂死。
+
+### 2.3 `/v1/models` 串行拉取且无缓存
+- **现状**：`models_handler`（`src/proxy/handlers.rs:418`）对每条 route **顺序** `await` 上游 `/v1/models`，单次 5s 超时；20 条 route 最坏 100s，且每次请求都重打一遍。
+- **方案**：`futures::join_all` 并发 + 60s TTL 缓存（缓存放 `ProxyState`，热重载时失效）。
+- **验收**：20 条 route 的 `/v1/models` p95 < 6s；重复请求命中缓存不打上游。
+
+### 2.4 统计缓冲区无上限
+- **现状**：`write_metric` 只在 flush 时 drain（`src/stats.rs:210`），高 QPS 下两个 flush 间隔内的 `Vec<RequestMetrics>` 可无限增长。
+- **方案**：单 key 上限（如 10k 条）+ 超限时降级为直方图累加（保留 p50/p95/p99 计数桶），丢弃明细并计数告警。
+- **验收**：压测 10 分钟内进程 RSS 平稳。
+
+### 2.5 启动路径不校验配置
+- **现状**：`main.rs:34` 用 `Config::load_from_file`（不校验），只有热重载走 `load_and_validate`。非法配置（port=0、weight=0、route 为空）能启动成功再到运行期出问题。
+- **方案**：启动统一走 `load_and_validate`；同时加 `lumina --check-config <path>` 干跑校验（见 4.2）。
+
+---
+
+## 3. P1 — 兼容性（v0.4.0 主线）
+
+### 3.1 端到端测试基建（其它兼容性工作的前置）
+- **现状**：`tests/` 全是纯函数单测（config 13、conversion 26、http_proxy 8、messages 3、tray 3），**没有一条**起服务打 mock 上游的集成测试；`Cargo.toml` 无 `wiremock`/`axum` dev-dependency。
+- **方案**：加 `wiremock`（或本地 axum mock）dev-dep，覆盖矩阵：5 provider × {stream, non-stream} × {200, 429, 5xx, HTML 错误页}，以及三套入站协议的等价性。
+- **验收**：新增 `tests/e2e/`，CI 里以 `cargo test` 全集跑通；后续每个 P0/P1 修复都必须带一条 e2e。
+
+### 3.2 流式 usage 语义不符合 OpenAI 规范
+- **现状**：`streaming.rs:416` 只在**第一个** chunk 里塞 `usage`，且 `completion_tokens: 0`；结尾只发 `data: [DONE]`。客户端传 `stream_options.include_usage` 会被直接丢弃（`OpenAIChatRequest` 无该字段）。
+- **方案**：解析 `stream_options.include_usage`；命中时在 `[DONE]` 前补一个 `choices: []` + 完整 `usage` 的收尾 chunk；无请求时保持现状（兼容性最优）。
+- **验收**：OpenAI 官方 SDK 开启 `include_usage` 能拿到最终 token 数。
+
+### 3.3 请求参数覆盖不全
+- **现状**：`OpenAIChatRequest`（`src/types.rs:12`）只有 11 个字段。以下被静默丢弃：
+  `max_completion_tokens`（新模型的长度限制，最影响体验）、`n`、`seed`、`logprobs`/`top_logprobs`、`logit_bias`、`parallel_tool_calls`、`user`/`metadata`/`store`、`response_format`（仅 Responses 侧用，Chat 侧不生效）、`prediction`。
+- **方案**：补齐字段 + 按 provider 能力表映射/丢弃，并在 `X-Lumina-Dropped-Params` 响应头或 debug 日志里标注被丢弃的字段（避免"以为生效"）。
+- **验收**：`max_completion_tokens` 在 5 个 provider 上都以正确字段名送达（Anthropic `max_tokens`、Gemini `maxOutputTokens`、Ollama `num_predict`）。
+
+### 3.4 多模态（vision）当前被拍平
+- **现状**：`MessageContent::as_string()`（`src/types.rs:49`）只取数组里的 `text`，`image_url` 块被**丢弃**。`anthropic` 入站的 `"image"` 块也没有分支（`grep '"image"'` 为空）。
+- **方案**：`MessageContent` 保留结构化 parts，按 provider 转 `image_url`（OpenAI）、`image` + base64/source（Anthropic）、`inlineData`/`fileData`（Gemini）；不支持的 provider 显式报错而不是静默丢图。
+- **验收**：一条带图的请求在 openai / anthropic / gemini 三条 route 上都能拿到图像描述。
+
+### 3.5 Anthropic 入站能力补齐
+- **现状**：`convert_anthropic_messages_to_chat`（`src/convert.rs:824`）只处理 `text` / `tool_use` / `tool_result`；`thinking` 块、`cache_control`、`top_k`、`metadata`、`tool_choice` 全部忽略，出站 `AnthropicChatRequest` 也没有 `tool_choice`（`src/types.rs:349`）。
+- **方案**：补 `tool_choice` 双向映射、`top_k`、`thinking.budget_tokens`（能映射到 `reasoning_effort` 的就映射，否则标注丢弃）、`cache_control` 透传到同构 provider。
+- **验收**：Claude Code 的 tool_choice / thinking 场景跑通（与 `docs/claude-code-setup.md` 的实际用法对齐）。
+
+### 3.6 补充端点
+- `/v1/embeddings`（RAG/工具链刚需，纯透传即可）、`/v1/completions`（legacy SDK）、`/v1/audio/transcriptions`（透传）暂缺。
+- 建议顺序：embeddings → completions → audio，全部做成"按 route 透传 + 统计"，不做格式转换。
+
+---
+
+## 4. P2 — 可观测与运维（v0.5.0）
+
+### 4.1 Prometheus `/metrics` + `/healthz`
+- PRD v0.2 列了指标端点，目前无。暴露：请求总数/错误数（按 model+provider+upstream）、延迟直方图、TTFT、in-flight 连接数、重试次数、上游 4xx/5xx 分布。
+- `/healthz` 返回进程存活；`/readyz` 做上游可达性抽查（可选开关）。
+- **注意**：`/metrics` 与 `/healthz` 必须加入 auth 白名单或单独端口，避免被 `auth_token` 挡住又被公网扫到。
+
+### 4.2 CLI 子命令
+- 现在只有 `lumina [config_path]`，无 `--version`、无 `--check-config`、无 reload 客户端。
+- 目标：`lumina run|check|reload [--config path]`；`check` 做 YAML 解析 + 校验 + route 冲突/重复 model 报告，退出码可进 CI。
+
+### 4.3 请求 ID 与访问日志
+- **现状**：`x-request-id` 硬编码 `req_{pid}`（`src/proxy/messages.rs:170`），一个进程内所有请求同 ID，无法排障；其余端点无 request id。
+- **方案**：入站读 `x-request-id`/`X-Request-Id`，没有则生成 ULID/UUID；注入 tracing span，出站带上；响应回写。
+- **验收**：一条请求的「入站 → 路由决策 → 上游 → 统计落盘」日志能用同一个 ID `grep` 串起来。
+
+### 4.4 成本核算
+- 现只有 token，没有钱。加 `pricing` 配置（按 model 或 provider 的 input/output 单价，支持货币与单位），在 `AggregatedStats` 里加 `cost` 字段。
+- 验收：`stats.jsonl` 能直接 `jq` 出「今天花了多少钱」。
+
+### 4.5 热重载覆盖缺口
+- 已查明**不能**热重载、但目前只靠 warnings 提示的：`server.port/host`、`logging.*`、`server.proxy`、`http_forward_proxy.host/port/enabled`、**CORS 配置**（`main.rs:253` 在启动时固化，热重载静默无效，且 `reload_config_handler` 连 warning 都没给）。
+- 方案：CORS 改为按请求读配置的中间件（或至少补 warning）；其余项在 `/v1/admin/config` 增加 `restart_required` 字段供外部自动化判断。
+
+### 4.6 日志轮转的诚实性
+- `rotation: "size"` + `max_size_mb` 实际走的是 daily 轮转（`src/logging.rs:90` 注释已承认），配置项等于骗人。要么真按大小轮转（换 `tracing-appender` 或自己包 writer），要么删掉该配置项并在 `validate()` 报错。
+
+---
+
+## 5. P2 — 交付与分发
+
+| 项 | 现状 | 目标 |
+|---|---|---|
+| Release 版本 | 停在 `v0.1.0`，功能已远超 | 先切 `v0.2.0`（Anthropic API + 转发代理 + 加权路由），之后每个 P1 阶段一个 tag |
+| CHANGELOG | 无 | 加 `CHANGELOG.md`，release workflow 自动取段 |
+| Docker 镜像 | CI 只 build，不 push（`docker.yml` 无 registry） | 推 `ghcr.io/dovics/lumina-proxy`，多架构（amd64 + arm64） |
+| ARM Linux | `install.sh:76` 只支持 x86_64，其他架构直接 die | 增加 `aarch64-unknown-linux-gnu` 产物与 install.sh 分支（树莓派/ARM 云主机场景） |
+| Docker Compose | `volumes` 挂 `./config.yaml.local`，与 `.gitignore` 的 `*.local` 不冲突但示例缺失 | 补一份 `config.yaml.local.example` 或改用环境变量覆盖 |
+| 一键安装 | systemd 单元已有 `NoNewPrivileges`/`ProtectSystem=full` | 补 `RestrictAddressFamilies`、`PrivateTmp`、`MemoryMax` 建议值，并支持 `--check` 自检 |
+
+---
+
+## 6. 后续（v1.0 方向）— 多租户与治理
+
+现状是"单 token 全权限"：`server.auth_token` 只有一个，任何人拿到就能用所有 model。真实团队场景必然需要：
+
+1. **多 API Key**：`api_keys: [{token, name, allowed_models, rpm, monthly_token_budget}]`，`auth_middleware` 解析出身份并注入 `Extensions`。
+2. **按 key 的配额与限流**：滑动窗口 RPM/TPM + 月度 token 预算，超限返 429 + `Retry-After`。
+3. **按 key 的用量视图**：`stats.jsonl` 增加 `api_key_name` 维度，`/v1/admin/usage?key=` 聚合查询。
+4. **模型访问控制**：key 不在 `allowed_models` 内的请求直接 404（不暴露 model 存在性）。
+5. （可选）**响应缓存**：`temperature=0` + 相同 prompt 的短 TTL 缓存，省 upstream 钱。
+
+这一步会动 `Config`、`auth.rs`、`stats.rs` 三个核心模块，建议等 2.x 的可靠性/兼容性稳定后再开，并且**先写设计文档**（沿用 `docs/superpowers/specs/` 的格式）。
+
+---
+
+## 7. 建议的迭代顺序
+
+| 阶段 | 内容 | 出口标准 |
+|---|---|---|
+| **S0（1-2 天）** | 推 2 个 pending commit；切 `v0.2.0`；修 §1.1 / §1.2 / §1.3 三个 bug | 三个 provider 各有一次真实端点成功请求；clippy/test/fmt 全绿 |
+| **S1（v0.3.0）** | §3.1 e2e 基建 → §2.1 故障转移 → §2.2 超时 → §2.3 models 并发缓存 → §2.4/2.5 | 压测无挂死；failover 有 e2e 覆盖 |
+| **S2（v0.4.0）** | §3.2 usage 规范 → §3.3 参数补齐 → §3.4 多模态 → §3.5 Anthropic 补齐 → §3.6 embeddings | OpenAI/Anthropic 官方 SDK 直连无感 |
+| **S3（v0.5.0）** | §4.1 metrics → §4.3 request id → §4.5/4.6 热重载与日志诚实性 → §5 分发 | Grafana 面板可查；ARM 有产物 |
+| **S4（v1.0）** | §6 多租户（先设计文档） | 设计评审通过后再拆实现 |
+
+---
+
+## 附：本次核对发现但暂不排期的小项
+
+- `auth.rs:48` token 用 `==` 比较，非恒定时间（本地代理风险低，多租户时随 §6 一起换 `subtle`）。
+- `default_max_files` / `max_size_mb` 等配置项在 `validate()` 里没有交叉校验（如 `rotation: size` 但 `max_size_mb` 为空）。
+- `prd.md` 第 5 节勾选框与第 4.4 节配置示例都已过期（示例里还是 `statistics.file_path`，代码是 `stats_file`），文档需要与实现对齐一次。

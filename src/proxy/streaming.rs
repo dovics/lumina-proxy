@@ -114,12 +114,10 @@ pub async fn handle_streaming(
         );
     }
 
-    let mut request_builder = state.client.post(backend_url.clone());
-    if let Some(api_key) = &route.api_key {
-        request_builder = request_builder.header("Authorization", format!("Bearer {}", api_key));
-    }
-    request_builder = request_builder.header("Content-Type", "application/json");
-    request_builder = request_builder.header("Accept", "text/event-stream");
+    let request_builder =
+        crate::proxy::auth_headers::apply_auth(state.client.post(backend_url.clone()), route);
+    let request_builder = request_builder.header("Content-Type", "application/json");
+    let request_builder = request_builder.header("Accept", "text/event-stream");
 
     let response = request_builder.body(body).send().await.map_err(|e| {
         tracing::error!(
