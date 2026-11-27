@@ -8,4 +8,5 @@ docs/superpowers
 
 *.local
 
-docs
+docs/*
+!docs/claude-code-setup.md
