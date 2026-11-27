@@ -16,4 +16,8 @@ pub struct ProxyState {
     pub client: reqwest::Client,
     /// Optional statistics writer for token usage logging - atomically updatable
     pub stats_writer: Arc<ArcSwap<Option<StatsWriter>>>,
+    /// Cached `/v1/models` payload, so a client polling the model list does not
+    /// fan out one upstream probe per configured model on every call. Cleared
+    /// on config reload, since the model list itself comes from the config.
+    pub models_cache: Arc<tokio::sync::Mutex<Option<crate::proxy::models_cache::CacheEntry>>>,
 }

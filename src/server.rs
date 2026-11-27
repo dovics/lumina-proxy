@@ -29,7 +29,12 @@ use crate::stats::StatsWriter;
 /// Applies the configured HTTP/HTTPS proxy. `NO_PROXY` is honoured by reqwest
 /// itself via the environment.
 pub fn build_client(config: &Config) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder();
+    // A dead upstream must fail fast rather than inherit the (long) request
+    // timeout, otherwise one unreachable host stalls a request for minutes
+    // while the failover logic never gets a chance to run.
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(config.server.connect_timeout())
+        .timeout(config.server.request_timeout());
 
     if let Some(proxy_config) = &config.server.proxy {
         if let Some(http_proxy) = &proxy_config.http {
@@ -73,6 +78,7 @@ pub async fn build_state(
         config_path,
         client,
         stats_writer: Arc::new(ArcSwap::from_pointee(stats_writer)),
+        models_cache: Arc::new(tokio::sync::Mutex::new(None)),
     }))
 }
 

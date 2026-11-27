@@ -43,6 +43,10 @@ async fn aggregation_task_actually_writes_the_stats_file() {
             auth_token: None,
             proxy: None,
             cors: None,
+            connect_timeout_secs: None,
+            request_timeout_secs: None,
+            stream_idle_timeout_secs: None,
+            models_cache_ttl_secs: None,
         },
         http_forward_proxy: None,
         logging: lumina::config::LoggingConfig {
@@ -52,6 +56,7 @@ async fn aggregation_task_actually_writes_the_stats_file() {
         },
         statistics: config.clone(),
         routes: vec![],
+        retry: None,
         version: 1,
         loaded_at: chrono::Utc::now(),
     };

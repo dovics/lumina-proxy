@@ -75,28 +75,31 @@
 
 ## 2. P1 — 可靠性（v0.3.0 主线）
 
-### 2.1 上游失败没有故障转移
-- **现状**：`weight` 只在**选择时**生效，选中的 upstream 返回 429/5xx/连接失败就直接透传给客户端，不会换下一个候选。PRD v0.2 明确列了"请求重试 / 故障转移"，目前是空的。
-- **方案**：`pick_backend_for_model` → `ordered_candidates`（按权重洗牌），对**幂等失败**（连接错误、429、502/503/504，且响应未开始流出）最多重试 N 次；流式一旦开始吐字节则不再重试。
-- **配置**：route 级 `max_retries`（默认 0，保持现有行为）+ 全局 `retry_on_status`。
-- **验收**：mock 上游 A 返 503、B 返 200，断言请求最终成功且 stats 记到 B、上游 A 计入 `error_count`。
+### 2.1 上游失败没有故障转移 ✅ done
+- **做了**：`Config::ordered_candidates_for_model`（权重洗牌，首个与 `pick_backend_for_model` 一致）+ `src/proxy/failover.rs::with_failover`。
+- **重试判定**：连接错误 / 2xx 但 body 不可用（如 HTML 假 200）/ `retry_on_status`（默认 429,502,503,504）→ 重试；400/401/404 等 4xx → 不重试（每个上游都会同样拒绝）。
+- **流式**：同一套逻辑，但**只在响应开始流出前**。这靠类型保证——handler 的所有失败路径都在返回 body 之前返回 `Err`。
+- **配置**：全局 `retry.{enabled,max_retries,retry_on_status,backoff_ms,backoff_max_ms}`（指数退避封顶）。
+- **测试**：5 条 e2e（503 转移、连接拒绝转移、流式转移、400 不重试、全失败仍报错）+ 12 条单测。逐个注入 bug 验证过测试有效。
 
-### 2.2 客户端超时策略缺失
-- **现状**：`reqwest::Client::builder()`（`src/main.rs:163`）没有 `timeout` / `connect_timeout` / `pool_idle_timeout`；上游 hang 住会永久占连接。
-- **方案**：`connect_timeout` 10s（可配）、`read_timeout`（首选 tokio 层 idle guard，避免长流被误杀）；流式加 SSE 心跳（`: ping`）防止中间代理断连。
-- **验收**：mock 上游不回包，10s 内返回 504 而非挂死。
+### 2.2 客户端超时策略缺失 ✅ done
+- **做了**：`build_client` 加 `connect_timeout`（默认 10s）+ `request_timeout`（默认 300s）；流式**不用**总超时（会掐断长流），改用 `stream_idle_timeout_secs`（默认 120s）在 `unfold` 里 `tokio::time::timeout` 包住每次 `next()`。
+- **配置**：`server.{connect_timeout_secs,request_timeout_secs,stream_idle_timeout_secs}`。
+- **测试**：不可路由地址 1s 内失败（不继承 5s 总超时）、挂死上游 1s 内变 502。
+- **未做**：SSE 心跳 `: ping`（客户端侧保活，非可靠性必需），留待后续。
 
-### 2.3 `/v1/models` 串行拉取且无缓存
-- **现状**：`models_handler`（`src/proxy/handlers.rs:418`）对每条 route **顺序** `await` 上游 `/v1/models`，单次 5s 超时；20 条 route 最坏 100s，且每次请求都重打一遍。
-- **方案**：`futures::join_all` 并发 + 60s TTL 缓存（缓存放 `ProxyState`，热重载时失效）。
-- **验收**：20 条 route 的 `/v1/models` p95 < 6s；重复请求命中缓存不打上游。
+### 2.3 `/v1/models` 串行拉取且无缓存 ✅ done
+- **做了**：`futures_util::future::join_all` 并发探测 + `src/proxy/models_cache.rs` 60s TTL 缓存（`ProxyState.models_cache`，热重载置空）。
+- **配置**：`server.models_cache_ttl_secs`（默认 60，0 = 禁用）。
+- **测试**：6 个模型各延迟 150ms，总耗时 <600ms（串行需 ~900ms）——注入串行实现后该测试确实失败；3 次 `/v1/models` 只打 1 次上游；热重载后拿到新模型列表。
 
 ### 2.4 统计缓冲区无上限
 - **现状**：`write_metric` 只在 flush 时 drain（`src/stats.rs:210`），高 QPS 下两个 flush 间隔内的 `Vec<RequestMetrics>` 可无限增长。
 - **方案**：单 key 上限（如 10k 条）+ 超限时降级为直方图累加（保留 p50/p95/p99 计数桶），丢弃明细并计数告警。
 - **验收**：压测 10 分钟内进程 RSS 平稳。
 
-### 2.5 启动路径不校验配置
+### 2.5 启动路径不校验配置 ✅ done
+- **做了**：`main.rs` 改用 `Config::load_and_validate`。非法配置在启动时即以具名错误退出，不再等到首个请求。
 - **现状**：`main.rs:34` 用 `Config::load_from_file`（不校验），只有热重载走 `load_and_validate`。非法配置（port=0、weight=0、route 为空）能启动成功再到运行期出问题。
 - **方案**：启动统一走 `load_and_validate`；同时加 `lumina --check-config <path>` 干跑校验（见 4.2）。
 

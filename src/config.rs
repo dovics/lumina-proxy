@@ -160,6 +160,114 @@ pub struct ServerConfig {
     pub proxy: Option<ProxyConfig>,
     /// CORS configuration
     pub cors: Option<CorsConfig>,
+    /// Timeout for establishing a TCP/TLS connection to an upstream, in
+    /// seconds (default 10). Distinct from `request_timeout_secs`: a hanging
+    /// TCP handshake otherwise inherits the (possibly very long) request
+    /// timeout and a single dead upstream stalls a request for minutes.
+    #[serde(default)]
+    pub connect_timeout_secs: Option<u64>,
+    /// Total timeout for a non-streaming upstream request, in seconds
+    /// (default 300). Ignored for streaming responses, which are governed by
+    /// `stream_idle_timeout_secs` instead.
+    #[serde(default)]
+    pub request_timeout_secs: Option<u64>,
+    /// Abort a streaming response when no bytes arrive for this many seconds
+    /// (default 120). Guards against a silently half-open upstream connection.
+    #[serde(default)]
+    pub stream_idle_timeout_secs: Option<u64>,
+    /// How long a `/v1/models` payload is cached, in seconds (default 60).
+    /// Set to 0 to disable caching and probe upstreams on every request.
+    #[serde(default)]
+    pub models_cache_ttl_secs: Option<u64>,
+}
+
+impl ServerConfig {
+    /// Effective connect timeout (default 10s)
+    pub fn connect_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.connect_timeout_secs.unwrap_or(10))
+    }
+
+    /// Effective total request timeout (default 300s)
+    pub fn request_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.request_timeout_secs.unwrap_or(300))
+    }
+
+    /// Effective streaming idle timeout (default 120s)
+    pub fn stream_idle_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stream_idle_timeout_secs.unwrap_or(120))
+    }
+}
+
+/// Serde helper: `true` when the field is absent.
+fn default_true() -> bool {
+    true
+}
+
+/// Default number of retries when every enabled upstream fails.
+fn default_max_retries() -> u32 {
+    2
+}
+
+/// Default upstream statuses that trigger a failover attempt.
+fn default_retry_on_status() -> Vec<u16> {
+    vec![429, 502, 503, 504]
+}
+
+/// Failover configuration.
+///
+/// When a chosen upstream fails in a way that is safe to retry (connection
+/// error, or one of `retry_on_status` returned before anything was streamed to
+/// the client), the proxy tries the remaining candidates for the same model
+/// instead of surfacing the error.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct RetryConfig {
+    /// Whether failover is attempted at all (default true)
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// How many *additional* upstreams to try after the first one fails
+    /// (default 2). The total attempts per request is capped by the number of
+    /// enabled candidates for the model, so this only limits wasted work.
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    /// Upstream HTTP statuses that count as a retryable failure (default
+    /// `[429, 502, 503, 504]`). A 4xx such as 400 or 401 is a request problem
+    /// that every upstream would repeat, so it is never retried.
+    #[serde(default = "default_retry_on_status")]
+    pub retry_on_status: Vec<u16>,
+    /// Backoff before the first retry, in milliseconds (default 100). Doubles
+    /// each attempt up to `backoff_max_ms`.
+    #[serde(default)]
+    pub backoff_ms: Option<u64>,
+    /// Ceiling for the exponential backoff, in milliseconds (default 2000)
+    #[serde(default)]
+    pub backoff_max_ms: Option<u64>,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_retries: default_max_retries(),
+            retry_on_status: default_retry_on_status(),
+            backoff_ms: None,
+            backoff_max_ms: None,
+        }
+    }
+}
+
+impl RetryConfig {
+    /// Whether a given upstream status should trigger a failover attempt
+    pub fn is_retryable_status(&self, status: u16) -> bool {
+        self.retry_on_status.contains(&status)
+    }
+
+    /// Backoff delay before retry number `attempt` (0-based)
+    pub fn backoff_for_attempt(&self, attempt: u32) -> std::time::Duration {
+        let base = self.backoff_ms.unwrap_or(100);
+        let cap = self.backoff_max_ms.unwrap_or(2000);
+        let shift = attempt.min(16);
+        std::time::Duration::from_millis(base.saturating_mul(1u64 << shift).min(cap))
+    }
 }
 
 /// Statistics configuration
@@ -246,6 +354,9 @@ pub struct Config {
     pub statistics: StatisticsConfig,
     /// List of routes mapping models to backends
     pub routes: Vec<RouteConfig>,
+    /// Failover configuration (absent means defaults)
+    #[serde(default)]
+    pub retry: Option<RetryConfig>,
     /// Configuration version (incremented on each reload)
     #[serde(skip)]
     pub version: u64,
@@ -403,6 +514,57 @@ impl Config {
         let candidates = self.find_backends_for_model(model);
         select_weighted_backend(&candidates, &mut rand::thread_rng())
     }
+
+    /// All enabled candidates for `model`, weighted-shuffled so the first entry
+    /// is the same upstream `pick_backend_for_model` would choose, and the rest
+    /// are the failover order.
+    ///
+    /// Weighted selection answers "who serves this request"; this answers "who
+    /// serves it, and who do we try if they fail". Keeping the two consistent
+    /// matters: a model with weight 9:1 should still prefer the heavy upstream
+    /// as its first attempt, and only fall back to the light one on failure.
+    pub fn ordered_candidates_for_model(&self, model: &str) -> Vec<&RouteConfig> {
+        let candidates = self.find_backends_for_model(model);
+        weighted_shuffle(&candidates, &mut rand::thread_rng())
+    }
+
+    /// Effective failover settings, defaulting when the section is absent.
+    pub fn retry_config(&self) -> RetryConfig {
+        self.retry.clone().unwrap_or_default()
+    }
+}
+
+/// Weighted shuffle: produces a permutation in which each route's chance of
+/// appearing early is proportional to its weight.
+///
+/// Implemented as repeated weighted selection without replacement, so the head
+/// of the result is distributed exactly like `select_weighted_backend`.
+pub fn weighted_shuffle<'a, R: rand::Rng>(
+    candidates: &[&'a RouteConfig],
+    rng: &mut R,
+) -> Vec<&'a RouteConfig> {
+    let mut remaining: Vec<&'a RouteConfig> = candidates.to_vec();
+    let mut ordered = Vec::with_capacity(remaining.len());
+
+    while !remaining.is_empty() {
+        match select_weighted_backend(&remaining, rng) {
+            Some(chosen) => {
+                if let Some(pos) = remaining.iter().position(|r| std::ptr::eq(*r, chosen)) {
+                    ordered.push(remaining.remove(pos));
+                } else {
+                    // Defensive: should be unreachable, but never loop forever.
+                    ordered.append(&mut remaining);
+                }
+            }
+            None => {
+                // Every remaining candidate has weight 0; validation rejects
+                // that, so drop them rather than spin.
+                break;
+            }
+        }
+    }
+
+    ordered
 }
 
 /// Select one candidate from a list of routes using weighted random selection.

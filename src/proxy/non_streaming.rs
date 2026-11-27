@@ -1,25 +1,54 @@
 //! Non-streaming request handling
 
+use super::failover::{AttemptFailure, AttemptResult};
 use super::state::ProxyState;
 use crate::config::{ProviderType, RouteConfig};
 use crate::convert::*;
 use crate::stats::RequestMetrics;
 use crate::token_counter::*;
 use crate::types::*;
-use axum::{Json, http::StatusCode};
-use serde_json::json;
 
 // =============================================================================
 // Non-streaming Request Handling
 // =============================================================================
 
-/// Handle a non-streaming chat completion request
+/// Handle a non-streaming chat completion request, failing over across the
+/// model's other upstreams when one fails.
+///
+/// Returns `Err` only when nothing was sent to the client, which is what makes
+/// the request safe to retry against another upstream.
 pub async fn handle_non_streaming(
+    state: &ProxyState,
+    req: OpenAIChatRequest,
+    model: &str,
+) -> AttemptResult<OpenAIChatResponse> {
+    let config = state.config.load();
+    let route_list = crate::proxy::failover::candidates(&config, model);
+    if route_list.is_empty() {
+        return Err(AttemptFailure::Transport(format!(
+            "No backend route configured for model: {model}"
+        )));
+    }
+    let retry = config.retry_config();
+
+    crate::proxy::failover::with_failover(state, model, &route_list, &retry, |route| {
+        let req = req.clone();
+        async move {
+            let backend_url = crate::proxy::url::build_backend_url(&route, model, false)
+                .map_err(|e| AttemptFailure::Transport(e.to_string()))?;
+            attempt_non_streaming(state, req, &route, backend_url).await
+        }
+    })
+    .await
+}
+
+/// One upstream attempt. Must not write to the client before returning `Err`.
+async fn attempt_non_streaming(
     state: &ProxyState,
     req: OpenAIChatRequest,
     route: &RouteConfig,
     backend_url: String,
-) -> Result<OpenAIChatResponse, (StatusCode, Json<serde_json::Value>)> {
+) -> AttemptResult<OpenAIChatResponse> {
     let model = req.model.clone();
     let start_time = std::time::Instant::now();
 
@@ -36,36 +65,22 @@ pub async fn handle_non_streaming(
     let body = match route.provider_type {
         ProviderType::Ollama => serde_json::to_vec(&convert_openai_to_ollama(&outgoing_req))
             .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("Failed to serialize Ollama request: {}", e) })),
-                )
+                AttemptFailure::Malformed(format!("Failed to serialize Ollama request: {}", e))
             }),
 
         ProviderType::Anthropic => serde_json::to_vec(&convert_openai_to_anthropic(&outgoing_req))
             .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(
-                        json!({ "error": format!("Failed to serialize Anthropic request: {}", e) }),
-                    ),
-                )
+                AttemptFailure::Malformed(format!("Failed to serialize Anthropic request: {}", e))
             }),
 
         ProviderType::Gemini => serde_json::to_vec(&convert_openai_to_gemini(&outgoing_req))
             .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("Failed to serialize Gemini request: {}", e) })),
-                )
+                AttemptFailure::Malformed(format!("Failed to serialize Gemini request: {}", e))
             }),
 
         ProviderType::OpenAi | ProviderType::OpenAiCompatible => serde_json::to_vec(&outgoing_req)
             .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("Failed to serialize OpenAI request: {}", e) })),
-                )
+                AttemptFailure::Malformed(format!("Failed to serialize OpenAI request: {}", e))
             }),
     };
 
@@ -94,12 +109,11 @@ pub async fn handle_non_streaming(
         );
     }
 
-    let response = request_builder.body(body).send().await.map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": format!("Backend request failed: {}", e) })),
-        )
-    })?;
+    let response = request_builder
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| AttemptFailure::Transport(e.to_string()))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -110,19 +124,13 @@ pub async fn handle_non_streaming(
             error_response = %error_text,
             "Backend returned error"
         );
-        return Err((
-            status,
-            Json(json!({ "error": format!("Backend returned error: {}", error_text) })),
-        ));
+        return Err(AttemptFailure::Status(status.as_u16(), error_text));
     }
 
     let (openai_resp, completion_tokens) = match route.provider_type {
         ProviderType::Ollama => {
             let ollama_resp: OllamaChatResponse = response.json().await.map_err(|e| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "error": format!("Failed to parse Ollama response: {}", e) })),
-                )
+                AttemptFailure::Malformed(format!("Failed to parse Ollama response: {}", e))
             })?;
             let resp = convert_ollama_to_openai(&ollama_resp, &model);
             let tokens = resp.usage.completion_tokens as usize;
@@ -131,10 +139,7 @@ pub async fn handle_non_streaming(
 
         ProviderType::Anthropic => {
             let anthropic_resp: AnthropicChatResponse = response.json().await.map_err(|e| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "error": format!("Failed to parse Anthropic response: {}", e) })),
-                )
+                AttemptFailure::Malformed(format!("Failed to parse Anthropic response: {}", e))
             })?;
             let resp = convert_anthropic_to_openai(&anthropic_resp, &model);
             let tokens = resp.usage.completion_tokens as usize;
@@ -143,10 +148,7 @@ pub async fn handle_non_streaming(
 
         ProviderType::Gemini => {
             let gemini_resp: GeminiChatResponse = response.json().await.map_err(|e| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "error": format!("Failed to parse Gemini response: {}", e) })),
-                )
+                AttemptFailure::Malformed(format!("Failed to parse Gemini response: {}", e))
             })?;
             let created = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -176,10 +178,7 @@ pub async fn handle_non_streaming(
                         body_preview = %body_text.chars().take(500).collect::<String>(),
                         "Failed to parse OpenAI response: {}", e
                     );
-                    (
-                        StatusCode::BAD_GATEWAY,
-                        Json(json!({ "error": format!("Failed to parse OpenAI response: {}", e) })),
-                    )
+                    AttemptFailure::Malformed(format!("Failed to parse OpenAI response: {}", e))
                 })?;
             let tokens = openai_resp.usage.completion_tokens as usize;
             openai_resp.model = model.clone();

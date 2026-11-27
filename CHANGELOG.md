@@ -4,6 +4,49 @@ All notable changes to Lumina-Proxy are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Upstream failover** — when the weighted-chosen upstream fails, the request
+  is retried against the model's other upstreams instead of surfacing the
+  error. Retryable failures are connection errors and the statuses in
+  `retry.retry_on_status` (default `[429, 502, 503, 504]`); a 4xx such as 400 or
+  401 is never retried, because every upstream would reject it identically.
+  Applies to streaming too, but only before the first byte reaches the client —
+  a mid-stream failure is surfaced rather than splicing two responses together.
+  Config: `retry.enabled`, `retry.max_retries`, `retry.retry_on_status`,
+  `retry.backoff_ms`, `retry.backoff_max_ms`.
+- **Upstream timeouts** — `server.connect_timeout_secs` (default 10),
+  `server.request_timeout_secs` (default 300, non-streaming) and
+  `server.stream_idle_timeout_secs` (default 120). The last one aborts a stream
+  that stops producing data, which previously hung forever on a half-open
+  connection. A dead upstream now fails fast instead of inheriting the full
+  request timeout.
+- **`/v1/models` caching** — payloads are cached for
+  `server.models_cache_ttl_secs` (default 60, `0` disables) and invalidated on
+  config reload. Upstream probes now run concurrently rather than serially, so
+  a config with N models costs one round trip rather than N.
+
+### Fixed
+
+- Non-streaming statistics recorded the local tiktoken estimate instead of the
+  upstream's reported `usage` — a request the upstream billed as 11 prompt
+  tokens was recorded as 1.
+- Startup used `Config::load_from_file` (parse only), so an invalid config was
+  accepted and only failed on the first request. Startup now runs the same
+  validation as a hot reload: a zero-weight route or a route with neither `url`
+  nor `base_url` stops the process immediately with a named error.
+
+### Testing
+
+- End-to-end test infrastructure over the real router: `MockUpstream` speaks
+  each provider's true wire format and records every request, so tests can
+  assert what Lumina actually sent upstream. 31 e2e tests cover the provider
+  matrix, inbound protocol equivalence, auth, error propagation, failover,
+  timeouts, caching, statistics and hot reload. Server assembly moved to
+  `src/server.rs` so tests exercise the real middleware and handlers.
+
 ## [0.2.0] - 2026-11-27
 
 First release since v0.1.0. Adds a second inbound protocol, weighted upstreams,

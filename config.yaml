@@ -16,6 +16,19 @@ server:
     origins: ["*"]           # 允许的来源，["*"] 表示允许所有，或 ["http://localhost:3000", "https://example.com"]
     # methods: ["GET", "POST", "OPTIONS"]  # 允许的 HTTP 方法（可选）
     # headers: ["Content-Type", "Authorization"]  # 允许的请求头（可选）
+  # 超时配置（全部可选，括号内为默认值）
+  # connect_timeout_secs: 10        # 连接上游的超时；死掉的上游会快速失败并触发故障转移
+  # request_timeout_secs: 300       # 非流式请求的总超时（流式由下面的 idle 控制）
+  # stream_idle_timeout_secs: 120   # 流式响应无数据超过该秒数则中断，防止半开连接挂死
+  # models_cache_ttl_secs: 60       # /v1/models 缓存秒数，0 表示不缓存（每次都探测上游）
+
+# 故障转移（可选）- 上游失败时自动换到同名的其它 upstream
+# retry:
+#   enabled: true
+#   max_retries: 2                  # 首次失败后最多再试几个 upstream
+#   retry_on_status: [429, 502, 503, 504]  # 触发转移的状态码（4xx 一律不重试）
+#   backoff_ms: 100                 # 首次重试前等待，逐次翻倍
+#   backoff_max_ms: 2000
 
 # HTTP Forward Proxy configuration
 # Provides standalone HTTP/HTTPS forward proxy functionality on a separate port

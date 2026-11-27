@@ -1,5 +1,6 @@
 //! Streaming request handling
 
+use super::failover::{AttemptFailure, AttemptResult};
 use super::state::ProxyState;
 use super::tools::aggregate_tool_calls;
 use crate::config::{ProviderType, RouteConfig};
@@ -7,15 +8,9 @@ use crate::convert::*;
 use crate::stats::RequestMetrics;
 use crate::token_counter::*;
 use crate::types::*;
-use axum::{
-    Json,
-    body::Body,
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
-};
+use axum::{body::Body, http::HeaderMap, response::IntoResponse};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use serde_json::json;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -37,12 +32,44 @@ enum StreamChunkResult {
 // =============================================================================
 
 /// Handle a streaming chat completion request
+/// Handle a streaming chat completion request, failing over across the model's
+/// other upstreams while — and only while — nothing has been sent downstream.
+///
+/// Every early return below happens before the response body is handed to axum,
+/// so a failed attempt is indistinguishable to the client from a request that
+/// was never made. That is what makes trying another upstream safe.
 pub async fn handle_streaming(
+    state: &ProxyState,
+    req: OpenAIChatRequest,
+    model: &str,
+) -> AttemptResult<axum::response::Response<Body>> {
+    let config = state.config.load();
+    let route_list = crate::proxy::failover::candidates(&config, model);
+    if route_list.is_empty() {
+        return Err(AttemptFailure::Transport(format!(
+            "No backend route configured for model: {model}"
+        )));
+    }
+    let retry = config.retry_config();
+
+    crate::proxy::failover::with_failover(state, model, &route_list, &retry, |route| {
+        let req = req.clone();
+        async move {
+            let backend_url = crate::proxy::url::build_backend_url(&route, model, true)
+                .map_err(|e| AttemptFailure::Transport(e.to_string()))?;
+            attempt_streaming(state, req, &route, backend_url).await
+        }
+    })
+    .await
+}
+
+/// One upstream attempt. Must not write to the client before returning `Err`.
+async fn attempt_streaming(
     state: &ProxyState,
     req: OpenAIChatRequest,
     route: &RouteConfig,
     backend_url: String,
-) -> Result<axum::response::Response<Body>, (StatusCode, Json<serde_json::Value>)> {
+) -> AttemptResult<axum::response::Response<Body>> {
     let model = req.model.clone();
     let start_time = std::time::Instant::now();
     let first_bytes_time = Arc::new(Mutex::new(None::<Instant>));
@@ -56,36 +83,22 @@ pub async fn handle_streaming(
     let body = match route.provider_type {
         ProviderType::Ollama => serde_json::to_vec(&convert_openai_to_ollama(&streaming_req))
             .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("Failed to serialize Ollama request: {}", e) })),
-                )
+                AttemptFailure::Malformed(format!("Failed to serialize Ollama request: {}", e))
             }),
 
         ProviderType::Anthropic => serde_json::to_vec(&convert_openai_to_anthropic(&streaming_req))
             .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(
-                        json!({ "error": format!("Failed to serialize Anthropic request: {}", e) }),
-                    ),
-                )
+                AttemptFailure::Malformed(format!("Failed to serialize Anthropic request: {}", e))
             }),
 
         ProviderType::Gemini => serde_json::to_vec(&convert_openai_to_gemini(&streaming_req))
             .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("Failed to serialize Gemini request: {}", e) })),
-                )
+                AttemptFailure::Malformed(format!("Failed to serialize Gemini request: {}", e))
             }),
 
         ProviderType::OpenAi | ProviderType::OpenAiCompatible => serde_json::to_vec(&streaming_req)
             .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("Failed to serialize OpenAI request: {}", e) })),
-                )
+                AttemptFailure::Malformed(format!("Failed to serialize OpenAI request: {}", e))
             }),
     };
 
@@ -125,10 +138,7 @@ pub async fn handle_streaming(
             error = %e,
             "Backend connection failed"
         );
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": format!("Backend request failed: {}", e) })),
-        )
+        AttemptFailure::Malformed(format!("Backend request failed: {}", e))
     })?;
 
     let status = response.status();
@@ -147,10 +157,7 @@ pub async fn handle_streaming(
             content_length = error_text.len(),
             "Backend returned error"
         );
-        return Err((
-            status,
-            Json(json!({ "error": format!("Backend returned error: {}", error_text) })),
-        ));
+        return Err(AttemptFailure::Status(status.as_u16(), error_text));
     }
 
     // Check Content-Type to detect error pages (e.g., Kimi returning HTML error pages with 200 status)
@@ -169,12 +176,10 @@ pub async fn handle_streaming(
             body_preview = %if body_text.len() > 500 { format!("{}...", &body_text[..500]) } else { body_text.clone() },
             "Backend returned non-SSE response (possibly error page)"
         );
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            Json(
-                json!({ "error": format!("Backend returned unexpected content type: {}", content_type) }),
-            ),
-        ));
+        return Err(AttemptFailure::Malformed(format!(
+            "Backend returned unexpected content type: {}",
+            content_type
+        )));
     }
 
     let bytes_stream = response.bytes_stream();
@@ -198,6 +203,7 @@ pub async fn handle_streaming(
 
     let provider_type = route.provider_type;
     let model_clone = model.clone();
+    let idle_timeout = state.config.load().server.stream_idle_timeout();
     let stats_writer_snapshot = state.stats_writer.load();
     let token_counter_clone = token_counter.clone();
 
@@ -481,7 +487,38 @@ pub async fn handle_streaming(
                     ));
                 }
 
-                match bytes_stream.next().await {
+                // Idle guard: a half-open upstream connection would otherwise
+                // leave the client waiting forever, since a streaming response
+                // deliberately has no overall timeout.
+                let next_item = match tokio::time::timeout(idle_timeout, bytes_stream.next()).await
+                {
+                    Ok(item) => item,
+                    Err(_) => {
+                        tracing::error!(
+                            timeout_secs = idle_timeout.as_secs(),
+                            "Upstream stream idle timeout exceeded, terminating"
+                        );
+                        let error_chunk: Result<Bytes, reqwest::Error> = Ok(Bytes::from(format!(
+                            "data: {{\"error\": \"Upstream stream produced no data for {} seconds\"}}\n\n",
+                            idle_timeout.as_secs()
+                        )));
+                        return Some((
+                            error_chunk,
+                            (
+                                bytes_stream,
+                                counter,
+                                id,
+                                created,
+                                model,
+                                String::new(),
+                                first_bytes_time,
+                                false,
+                            ),
+                        ));
+                    }
+                };
+
+                match next_item {
                     Some(bytes_result) => {
                         let bytes = match bytes_result {
                             Ok(b) => b,

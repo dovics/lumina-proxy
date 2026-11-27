@@ -4,7 +4,7 @@ use super::non_streaming::handle_non_streaming;
 use super::responses_convert::{convert_chat_sse_to_responses_sse, fetch_upstream_model_info};
 use super::state::ProxyState;
 use super::streaming::handle_streaming;
-use super::url::{build_backend_url, build_backend_url_for_endpoint};
+use super::url::build_backend_url_for_endpoint;
 use crate::config::Config;
 use crate::convert::{convert_chat_to_responses, convert_responses_to_chat};
 use crate::stats::{RequestMetrics, StatsWriter};
@@ -68,7 +68,10 @@ pub async fn proxy_handler(
 
     let config = state.config.load();
     let model = req.model.clone();
-    let Some(route) = config.pick_backend_for_model(&model) else {
+    let is_streaming = req.stream.unwrap_or(false);
+
+    let candidates = config.ordered_candidates_for_model(&model);
+    let Some(first) = candidates.first() else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("No backend route configured for model: {}", model) })),
@@ -78,35 +81,24 @@ pub async fn proxy_handler(
 
     tracing::info!(
         model = %model,
-        provider_type = ?route.provider_type,
-        upstream = %route.upstream_label(),
-        weight = route.weight,
+        provider_type = ?first.provider_type,
+        upstream = %first.upstream_label(),
+        weight = first.weight,
+        candidates = candidates.len(),
         "Routed request to weighted upstream"
     );
 
-    let is_streaming = req.stream.unwrap_or(false);
-
-    let backend_url = match build_backend_url(route, &model, is_streaming) {
-        Ok(url) => url,
-        Err(e) => {
-            tracing::warn!(model = %model, error = %e, "Failed to build backend URL");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
-
     if is_streaming {
-        match handle_streaming(&state, req, route, backend_url).await {
+        // Both paths fail over across the model's other upstreams themselves.
+        match handle_streaming(&state, req, &model).await {
             Ok(response) => response.into_response(),
-            Err((status, error)) => (status, error).into_response(),
+            Err(failure) => super::failover::failure_response(failure).into_response(),
         }
     } else {
-        match handle_non_streaming(&state, req, route, backend_url).await {
+        // Non-streaming fails over across the model's other upstreams itself.
+        match handle_non_streaming(&state, req, &model).await {
             Ok(response) => (StatusCode::OK, Json(response)).into_response(),
-            Err((status, error)) => (status, error).into_response(),
+            Err(failure) => super::failover::failure_response(failure).into_response(),
         }
     }
 }
@@ -378,32 +370,21 @@ pub async fn responses_handler(
         }
     } else {
         tracing::debug!("Taking use_native_responses=FALSE branch");
-        let backend_url = match build_backend_url(route, &model, is_streaming) {
-            Ok(url) => url,
-            Err(e) => {
-                tracing::warn!(model = %model, error = %e, "Failed to build backend URL for non-streaming");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": e.to_string() })),
-                )
-                    .into_response();
-            }
-        };
 
         let chat_req = convert_responses_to_chat(&req);
 
         tracing::debug!(
             model = %chat_req.model,
-            backend_url = %backend_url,
             provider_type = ?route.provider_type,
             is_streaming = %is_streaming,
             message_count = chat_req.messages.len(),
-            "Prepared chat request for streaming - about to call handle_streaming"
+            "Prepared chat request for the Responses API conversion path"
         );
 
         if is_streaming {
             tracing::debug!("Calling handle_streaming for Responses API");
-            match handle_streaming(&state, chat_req.clone(), route, backend_url).await {
+            // The streaming layer picks its own upstream so it can fail over.
+            match handle_streaming(&state, chat_req.clone(), &model).await {
                 Ok(response) => {
                     let (parts, body) = response.into_parts();
 
@@ -429,17 +410,17 @@ pub async fn responses_handler(
                     tracing::debug!("Responses API streaming: returning transformed stream");
                     response.into_response()
                 }
-                Err((status, error)) => {
+                Err(failure) => {
                     tracing::error!(
-                        status = %status,
-                        error = ?error,
-                        "handle_streaming returned error for Responses API streaming"
+                        status = %failure.status_code(),
+                        error = %failure.message(),
+                        "handle_streaming failed for Responses API streaming"
                     );
-                    (status, error).into_response()
+                    super::failover::failure_response(failure).into_response()
                 }
             }
         } else {
-            match handle_non_streaming(&state, chat_req, route, backend_url).await {
+            match handle_non_streaming(&state, chat_req, &model).await {
                 Ok(chat_resp) => {
                     let created_at = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -448,13 +429,12 @@ pub async fn responses_handler(
                     let responses_resp = convert_chat_to_responses(&chat_resp, created_at);
                     (StatusCode::OK, Json(responses_resp)).into_response()
                 }
-                Err((status, error)) => {
+                Err(failure) => {
                     tracing::error!(
-                        status = %status,
-                        error = ?error,
-                        "handle_non_streaming returned error for Responses API"
+                        error = %failure.message(),
+                        "handle_non_streaming failed for Responses API"
                     );
-                    (status, error).into_response()
+                    super::failover::failure_response(failure).into_response()
                 }
             }
         }
@@ -467,28 +447,54 @@ pub async fn responses_handler(
 
 /// Axum handler for GET /v1/models - returns list of all enabled models
 pub async fn models_handler(State(state): State<Arc<ProxyState>>) -> impl IntoResponse {
+    // Serve from cache when fresh: listing models probes every upstream, and
+    // clients poll this endpoint far more often than the list changes.
+    {
+        let cache = state.models_cache.lock().await;
+        if let Some(cached) = super::models_cache::fresh(&cache) {
+            tracing::debug!(entries = cached.data.len(), "Serving /v1/models from cache");
+            return (StatusCode::OK, Json(cached)).into_response();
+        }
+    }
+
+    let config = state.config.load();
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let config = state.config.load();
-    let mut data = Vec::new();
+    // Deduplicate first: several routes may share a model_name (weighted
+    // upstreams), and each distinct model needs exactly one probe.
     let mut seen_models = std::collections::HashSet::new();
-    for route in config.routes.iter().filter(|route| route.enabled) {
-        // Multiple routes may share a model_name (weighted upstreams) - list
-        // each model once, using its first configured upstream for metadata
-        if !seen_models.insert(route.model_name.clone()) {
-            continue;
-        }
-        let model_info = fetch_upstream_model_info(&state.client, route, created).await;
-        data.push(model_info);
-    }
+    let unique_routes: Vec<&crate::config::RouteConfig> = config
+        .routes
+        .iter()
+        .filter(|route| route.enabled)
+        .filter(|route| seen_models.insert(route.model_name.clone()))
+        .collect();
+
+    // Probe in parallel: serially, a config with N models costs N round trips
+    // end to end, which is what makes this endpoint slow in the first place.
+    let probes = unique_routes.iter().map(|route| {
+        let client = state.client.clone();
+        async move { fetch_upstream_model_info(&client, route, created).await }
+    });
+    let data = futures_util::future::join_all(probes).await;
 
     let response = OpenAIModelsListResponse {
         object: "list".to_string(),
         data,
     };
+
+    let ttl = config
+        .server
+        .models_cache_ttl_secs
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(super::models_cache::DEFAULT_TTL);
+    if !ttl.is_zero() {
+        let mut cache = state.models_cache.lock().await;
+        *cache = Some(super::models_cache::CacheEntry::new(response.clone(), ttl));
+    }
 
     (StatusCode::OK, Json(response)).into_response()
 }
@@ -593,6 +599,8 @@ pub async fn reload_config_handler(State(state): State<Arc<ProxyState>>) -> impl
     }
 
     state.config.store(Arc::new(new_config));
+    // The model list is derived from the config, so a reload invalidates it.
+    *state.models_cache.lock().await = None;
     tracing::info!("Configuration reloaded successfully");
 
     (

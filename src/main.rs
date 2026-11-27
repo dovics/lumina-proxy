@@ -22,8 +22,9 @@ fn main() -> Result<()> {
         .nth(1)
         .unwrap_or_else(|| "./config.yaml".to_string());
 
-    // Load configuration
-    let config = Config::load_from_file(&config_path)?;
+    // Validate at startup, not just on reload: a bad port or a route with
+    // neither url nor base_url should fail here rather than on first request.
+    let config = Config::load_and_validate(&config_path).map_err(anyhow::Error::msg)?;
 
     // Initialize logging
     init_logging(&config.logging)?;

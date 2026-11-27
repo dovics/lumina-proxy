@@ -11,7 +11,6 @@
 use super::non_streaming::handle_non_streaming;
 use super::state::ProxyState;
 use super::streaming::handle_streaming;
-use super::url::build_backend_url;
 use crate::convert::{
     convert_anthropic_messages_to_chat, convert_chat_to_anthropic_messages,
     map_finish_reason_to_stop_reason,
@@ -132,21 +131,9 @@ pub async fn messages_handler(State(state): State<Arc<ProxyState>>, bytes: Bytes
     let is_streaming = req.stream.unwrap_or(false);
     chat_req.stream = Some(is_streaming);
 
-    let backend_url = match build_backend_url(route, &model, is_streaming) {
-        Ok(url) => url,
-        Err(e) => {
-            tracing::warn!(model = %model, error = %e, "Failed to build backend URL");
-            return anthropic_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "api_error",
-                e.to_string(),
-            );
-        }
-    };
-
     if is_streaming {
         let prompt_tokens = count_prompt_tokens(&chat_req) as u32;
-        match handle_streaming(&state, chat_req, route, backend_url).await {
+        match handle_streaming(&state, chat_req, &model).await {
             Ok(response) => {
                 let (parts, body) = response.into_parts();
                 let message_id = format!(
@@ -174,50 +161,34 @@ pub async fn messages_handler(State(state): State<Arc<ProxyState>>, bytes: Bytes
                 );
                 response
             }
-            Err((status, error)) => {
+            Err(failure) => {
+                let status = failure.status_code();
                 tracing::error!(
                     status = %status,
-                    error = ?error,
-                    "handle_streaming returned error for Anthropic Messages API"
+                    error = %failure.message(),
+                    "handle_streaming failed for Anthropic Messages API"
                 );
-                anthropic_error(
-                    status,
-                    map_status_to_error_type(status),
-                    extract_error_message(&error),
-                )
+                anthropic_error(status, map_status_to_error_type(status), failure.message())
             }
         }
     } else {
-        match handle_non_streaming(&state, chat_req, route, backend_url).await {
+        match handle_non_streaming(&state, chat_req, &model).await {
             Ok(chat_resp) => {
                 let mut resp = convert_chat_to_anthropic_messages(&chat_resp);
                 resp.model = model;
                 (StatusCode::OK, Json(resp)).into_response()
             }
-            Err((status, error)) => {
+            Err(failure) => {
+                let status = failure.status_code();
                 tracing::error!(
                     status = %status,
-                    error = ?error,
-                    "handle_non_streaming returned error for Anthropic Messages API"
+                    error = %failure.message(),
+                    "handle_non_streaming failed for Anthropic Messages API"
                 );
-                anthropic_error(
-                    status,
-                    map_status_to_error_type(status),
-                    extract_error_message(&error),
-                )
+                anthropic_error(status, map_status_to_error_type(status), failure.message())
             }
         }
     }
-}
-
-/// Pull a human-readable message out of the internal `{"error": "..."}` shape
-fn extract_error_message(error: &Json<serde_json::Value>) -> String {
-    error
-        .0
-        .get("error")
-        .and_then(|e| e.as_str())
-        .map(String::from)
-        .unwrap_or_else(|| error.0.to_string())
 }
 
 // =============================================================================

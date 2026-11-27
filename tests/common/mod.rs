@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::State;
@@ -57,6 +58,11 @@ pub enum Reply {
     Sse(Vec<(Option<String>, Value)>),
     /// An error status with a plain-text body.
     Error(StatusCode, String),
+    /// Accept the connection and never answer, so the client blocks. Used to
+    /// exercise timeouts.
+    Never,
+    /// Wait, then produce the inner reply.
+    Delayed(Duration, Box<Reply>),
 }
 
 /// Router closure answering by path.
@@ -104,6 +110,13 @@ impl MockUpstream {
     pub async fn with_reply(reply: Reply) -> Self {
         let reply = Arc::new(reply);
         Self::start(move |_path| (*reply).clone()).await
+    }
+
+    /// Same, but waits `delay` before answering — lets a test distinguish
+    /// concurrent from serial callers by measuring elapsed time.
+    pub async fn with_delay(delay: Duration, reply: Reply) -> Self {
+        let reply = Arc::new(reply);
+        Self::start(move |_path| Reply::Delayed(delay, Box::new((*reply).clone()))).await
     }
 
     /// Every request received so far, oldest first.
@@ -170,9 +183,24 @@ async fn handle(
         body: body_json,
     });
 
-    match router(&path_and_query) {
+    respond(router(&path_and_query), path_and_query).await
+}
+
+/// Turn a `Reply` into an HTTP response. Split out so `Reply::Delayed` can
+/// recurse without awaiting inside a match arm.
+async fn respond(reply: Reply, _path: String) -> Response {
+    match reply {
         Reply::Json(value) => (StatusCode::OK, Json(value)).into_response(),
         Reply::Error(status, message) => (status, message).into_response(),
+        Reply::Delayed(delay, inner) => {
+            tokio::time::sleep(delay).await;
+            Box::pin(respond(*inner, _path)).await
+        }
+        Reply::Never => {
+            // Hold the request open. The client must give up on its own.
+            std::future::pending::<()>().await;
+            unreachable!("a pending future never returns")
+        }
         Reply::Sse(frames) => {
             let mut body = String::new();
             for (event, data) in frames {
@@ -376,6 +404,55 @@ statistics:
         )
     }
 
+    /// Start Lumina with a caller-supplied `server:` block (timeouts, cache TTL,
+    /// ...) instead of the default one. `routes_yaml` still carries the routes.
+    pub async fn start_with_server_yaml(routes_yaml: &str, server_yaml: &str) -> Self {
+        let yaml = format!("{server_yaml}\n{routes_yaml}\n");
+        Self::spawn_from_yaml("lumina-e2e-custom", &yaml).await
+    }
+
+    /// Write `yaml` to a temp file, assemble the real state and router, and
+    /// serve them on an ephemeral port. Shared by every constructor below.
+    async fn spawn_from_yaml(prefix: &str, yaml: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}.yaml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, yaml).unwrap();
+
+        let config = lumina::config::Config::load_and_validate(path.to_str().unwrap())
+            .expect("generated test config must be valid");
+
+        let shared = Arc::new(arc_swap::ArcSwap::from_pointee(config));
+        let state = lumina::server::build_state(shared, path.to_string_lossy().to_string())
+            .await
+            .expect("state must build");
+        let router = lumina::server::build_router(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap();
+
+        Self {
+            addr,
+            base: format!("http://{}", addr),
+            client,
+            _config_path: path,
+        }
+    }
+
     /// Start Lumina with a bearer/x-api-key token required on every endpoint.
     pub async fn start_with_auth(routes_yaml: &str, token: &str) -> Self {
         let (server, _) = Self::start_with_server_token(routes_yaml, token).await;
@@ -457,6 +534,20 @@ statistics:
 
     pub fn url(&self, path: &str) -> String {
         format!("{}{}", self.base, path)
+    }
+
+    /// POST a chat completion asking for a stream, returning (status, raw body).
+    pub async fn stream(&self, body: Value) -> (StatusCode, String) {
+        let resp = self
+            .client
+            .post(self.url("/v1/chat/completions"))
+            .json(&body)
+            .send()
+            .await
+            .expect("request must complete");
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        (status, text)
     }
 
     /// POST a chat completion and return (status, parsed JSON).
