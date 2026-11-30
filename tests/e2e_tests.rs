@@ -753,6 +753,45 @@ async fn passthrough_upstream_reports_no_dropped_params() {
 }
 
 #[tokio::test]
+async fn passthrough_upstream_does_not_report_unknown_fields() {
+    // `#[serde(flatten)]` re-emits unknown fields, so an openai-compatible
+    // upstream receives them verbatim. Claiming a loss here would be as
+    // misleading as staying silent about a real one.
+    let upstream = MockUpstream::with_reply(Reply::Json(openai_reply("hi", 1, 1))).await;
+    let routes = format!(
+        r#"routes:
+  - model_name: "m"
+    provider_type: "openai-compatible"
+    url: "{url}/v1/chat/completions"
+    api_key: "k"
+    enabled: true"#,
+        url = upstream.url
+    );
+    let (server, _) = TestServer::start(&routes, "").await;
+
+    let resp = server
+        .chat_response(&json!({
+            "model": "m",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "some_future_param": true
+        }))
+        .await;
+
+    assert_eq!(resp.status(), 200);
+    assert!(
+        resp.headers().get("x-lumina-dropped-params").is_none(),
+        "the field reaches the upstream, so it was not dropped"
+    );
+
+    let hit = upstream.only_request_at("/v1/chat/completions");
+    assert_eq!(
+        hit.body["some_future_param"], true,
+        "unknown fields must survive the round trip: {}",
+        hit.body
+    );
+}
+
+#[tokio::test]
 async fn ollama_upstream_receives_sampling_params_inside_options() {
     let upstream = MockUpstream::with_reply(Reply::Json(ollama_reply("hi", 2, 3))).await;
     let routes = format!(

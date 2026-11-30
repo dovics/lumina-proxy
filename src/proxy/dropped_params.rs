@@ -180,12 +180,22 @@ pub fn dropped_params(req: &OpenAIChatRequest, provider: ProviderType) -> Vec<&'
 
 /// Like [`dropped_params`], but also includes unknown top-level fields captured
 /// by `#[serde(flatten)]`, which need owned strings to name.
+///
+/// Only non-passthrough providers report them: `#[serde(flatten)]` re-emits the
+/// extras when the request is serialized, so an openai-compatible upstream
+/// really does receive them. Reporting those would be the opposite failure —
+/// naming a loss that never happened.
 pub fn dropped_params_owned(req: &OpenAIChatRequest, provider: ProviderType) -> Vec<String> {
     let mut report: Vec<String> = dropped_params(req, provider)
         .into_iter()
         .map(str::to_string)
         .collect();
-    report.extend(req.extra.keys().cloned());
+    if !matches!(
+        provider,
+        ProviderType::OpenAi | ProviderType::OpenAiCompatible
+    ) {
+        report.extend(req.extra.keys().cloned());
+    }
     report
 }
 
@@ -304,6 +314,23 @@ mod tests {
 
         let report = dropped_params_owned(&req, ProviderType::Anthropic);
         assert_eq!(report, vec!["future_param"]);
+    }
+
+    #[test]
+    fn unknown_fields_are_not_reported_for_passthrough_providers() {
+        // `#[serde(flatten)]` re-emits the extras, so the upstream receives
+        // them; naming them as dropped would be a false alarm.
+        let mut req = base();
+        req.extra
+            .insert("future_param".to_string(), serde_json::json!(1));
+
+        for provider in [ProviderType::OpenAi, ProviderType::OpenAiCompatible] {
+            let report = dropped_params_owned(&req, provider);
+            assert!(
+                report.is_empty(),
+                "{provider:?} forwards unknown fields, so nothing was dropped: {report:?}"
+            );
+        }
     }
 
     #[test]
