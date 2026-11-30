@@ -7,6 +7,7 @@
 
 mod common;
 
+use axum::http::StatusCode;
 use common::*;
 use serde_json::{Value, json};
 
@@ -534,4 +535,138 @@ async fn admin_config_masks_secrets() {
         "api key must never appear in /v1/admin/config: {text}"
     );
     assert!(body["routes"].is_array());
+}
+
+// =============================================================================
+// Parameter compatibility (§3.2 / §3.3)
+//
+// Both of these used to be dropped silently by serde: the request still
+// succeeded, the upstream just used its own defaults. That silence is the bug —
+// a reasoning model with a default budget spends it all on thinking and returns
+// an empty message.
+// =============================================================================
+
+#[tokio::test]
+async fn max_completion_tokens_reaches_the_upstream() {
+    let upstream = MockUpstream::with_reply(Reply::Json(openai_reply("ok", 5, 5))).await;
+    let server = TestServer::single_route("m", &upstream.url).await;
+
+    let (status, _) = server
+        .chat(json!({
+            "model": "m",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_completion_tokens": 16384
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let sent = upstream.only_request_at("/v1/chat/completions");
+    let body: Value = sent.body.clone();
+    assert_eq!(
+        body["max_completion_tokens"], 16384,
+        "the limit must be forwarded, not swallowed by the proxy"
+    );
+}
+
+/// Without `include_usage` the stream keeps its old shape: no usage chunk.
+#[tokio::test]
+async fn stream_without_include_usage_sends_no_usage_chunk() {
+    let upstream = MockUpstream::with_reply(openai_sse(&["Hello", " world"], 11, 2)).await;
+    let server = TestServer::single_route("m", &upstream.url).await;
+
+    let (status, body) = server
+        .stream(json!({
+            "model": "m",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // A usage-only chunk is identified by its empty `choices` array; that is
+    // the frame `include_usage` is supposed to add, and nothing else emits one.
+    let usage_only_chunks = body
+        .lines()
+        .filter(|l| l.starts_with("data: ") && l.contains("\"choices\":[]"))
+        .count();
+    assert_eq!(
+        usage_only_chunks, 0,
+        "without include_usage the stream shape must stay unchanged"
+    );
+}
+
+#[tokio::test]
+async fn include_usage_appends_a_final_usage_chunk_before_done() {
+    // This upstream sends no usage at all, which is exactly when the proxy owes
+    // the client a summary.
+    let upstream = MockUpstream::with_reply(openai_sse_without_usage(&["Hello", " world"])).await;
+    let server = TestServer::single_route("m", &upstream.url).await;
+
+    let (status, body) = server
+        .stream(json!({
+            "model": "m",
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let data_lines: Vec<&str> = body
+        .lines()
+        .filter(|l| l.starts_with("data: "))
+        .map(|l| &l["data: ".len()..])
+        .collect();
+
+    // The last data frame is [DONE]; the one before it is the usage summary.
+    assert_eq!(data_lines.last().copied(), Some("[DONE]"));
+    let usage_line = data_lines[data_lines.len() - 2];
+    let usage_chunk: Value =
+        serde_json::from_str(usage_line).expect("the penultimate frame must be JSON");
+
+    assert_eq!(
+        usage_chunk["choices"],
+        json!([]),
+        "a usage-only chunk carries no choices, per the OpenAI contract"
+    );
+    assert!(usage_chunk["usage"]["prompt_tokens"].as_u64().unwrap() > 0);
+    assert!(
+        usage_chunk["usage"]["completion_tokens"].as_u64().unwrap() > 0,
+        "the real completion count must be reported, not zero"
+    );
+    assert!(usage_chunk["usage"]["total_tokens"].as_u64().unwrap() > 0);
+}
+
+/// When the upstream reports real usage, that truth must win over the proxy's
+/// local tokenizer estimate — even with `include_usage` on. Emitting a second,
+/// estimate-based usage chunk after the real one silently downgrades the numbers
+/// a client sees.
+#[tokio::test]
+async fn include_usage_does_not_overwrite_upstream_usage_with_estimates() {
+    let upstream = MockUpstream::with_reply(openai_sse(&["Hello", " world"], 34, 13)).await;
+    let server = TestServer::single_route("m", &upstream.url).await;
+
+    let (status, body) = server
+        .stream(json!({
+            "model": "m",
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The frame a client would read the final usage from: the last data frame
+    // before [DONE].
+    let frames: Vec<&str> = body
+        .lines()
+        .filter(|l| l.starts_with("data: ") && l.contains("\"usage\""))
+        .collect();
+    let last: Value = serde_json::from_str(&frames.last().unwrap()["data: ".len()..]).unwrap();
+
+    assert_eq!(
+        last["usage"]["completion_tokens"], 13,
+        "the upstream's real count must survive, not be replaced by an estimate"
+    );
+    assert_eq!(last["usage"]["prompt_tokens"], 34);
 }

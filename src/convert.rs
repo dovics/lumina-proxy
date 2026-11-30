@@ -42,7 +42,7 @@ pub fn convert_openai_to_ollama(req: &OpenAIChatRequest) -> OllamaChatRequest {
         messages,
         temperature: req.temperature,
         top_p: req.top_p,
-        num_predict: req.max_tokens,
+        num_predict: req.output_token_limit(),
         stream: req.stream,
         stop: req.stop.clone(),
         tools,
@@ -137,7 +137,7 @@ pub fn convert_openai_to_anthropic(req: &OpenAIChatRequest) -> AnthropicChatRequ
     }
 
     // Anthropic requires max_tokens to be present, so default to 4096 if not specified
-    let max_tokens = req.max_tokens.unwrap_or(4096);
+    let max_tokens = req.output_token_limit().unwrap_or(4096);
 
     // Convert OpenAI tools to Anthropic tools format
     let tools = req.tools.as_ref().map(|tools| {
@@ -297,13 +297,13 @@ pub fn convert_openai_to_gemini(req: &OpenAIChatRequest) -> GeminiChatRequest {
 
     let generation_config = if req.temperature.is_some()
         || req.top_p.is_some()
-        || req.max_tokens.is_some()
+        || req.output_token_limit().is_some()
         || req.stop.is_some()
     {
         Some(GeminiGenerationConfig {
             temperature: req.temperature,
             top_p: req.top_p,
-            max_output_tokens: req.max_tokens,
+            max_output_tokens: req.output_token_limit(),
             stop_sequences: req.stop.clone(),
         })
     } else {
@@ -575,7 +575,7 @@ pub fn convert_responses_to_chat(req: &ResponsesRequest) -> OpenAIChatRequest {
         messages,
         temperature: req.temperature,
         top_p: req.top_p,
-        max_tokens: req.max_output_tokens,
+        max_completion_tokens: req.max_output_tokens,
         stream: req.stream,
         tools,
         tool_choice: req.tool_choice.clone(),

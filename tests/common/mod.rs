@@ -282,6 +282,35 @@ pub fn openai_sse(content_parts: &[&str], prompt_tokens: u32, completion_tokens:
     Reply::Sse(frames)
 }
 
+/// An OpenAI SSE stream whose frames carry **no** usage block, as some
+/// openai-compatible gateways do. Used to exercise the proxy's usage-synthesis
+/// path, which must stay silent when the upstream reports usage itself.
+pub fn openai_sse_without_usage(content_parts: &[&str]) -> Reply {
+    let frames: Vec<(Option<String>, Value)> = content_parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let is_last = i == content_parts.len() - 1;
+            (
+                None,
+                json!({
+                    "id": "chatcmpl-mock",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "upstream-model",
+                    "choices": [{
+                        "index": 0,
+                        "delta": if is_last { json!({}) } else { json!({ "content": part }) },
+                        "finish_reason": if is_last { json!("stop") } else { Value::Null }
+                    }]
+                }),
+            )
+        })
+        .collect();
+
+    Reply::Sse(frames)
+}
+
 /// An Anthropic Messages API response body (the real shape, not OpenAI's).
 pub fn anthropic_reply(content: &str, input_tokens: u32, output_tokens: u32) -> Value {
     json!({

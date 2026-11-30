@@ -500,7 +500,10 @@ fn test_convert_responses_to_chat_with_string_input() {
     );
     assert_eq!(chat_req.temperature, Some(0.7));
     assert_eq!(chat_req.top_p, Some(0.9));
-    assert_eq!(chat_req.max_tokens, Some(100));
+    // The Responses API's `max_output_tokens` maps onto the modern
+    // `max_completion_tokens` field, which is what current OpenAI models read.
+    assert_eq!(chat_req.max_completion_tokens, Some(100));
+    assert_eq!(chat_req.output_token_limit(), Some(100));
     assert_eq!(chat_req.stream, Some(false));
 }
 

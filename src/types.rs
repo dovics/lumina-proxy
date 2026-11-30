@@ -18,8 +18,19 @@ pub struct OpenAIChatRequest {
     pub top_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    /// Newer OpenAI models (o1/o3/gpt-5 and most current gateways) cap output
+    /// length with `max_completion_tokens` instead of `max_tokens`. It was being
+    /// silently dropped by serde, which is catastrophic for reasoning models:
+    /// the upstream then applies its own default, the thinking chain consumes
+    /// it, and the client gets an empty message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
+    /// Streaming-only options. `include_usage` asks for a final chunk whose
+    /// `usage` reports real token counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<StreamOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -34,6 +45,34 @@ pub struct OpenAIChatRequest {
     pub response_format: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+}
+
+impl OpenAIChatRequest {
+    /// The output-token limit the caller actually asked for.
+    ///
+    /// `max_completion_tokens` wins when both are present: it is the newer field
+    /// and the one the caller's model expects. `max_tokens` remains the fallback
+    /// for older clients and most third-party SDKs.
+    pub fn output_token_limit(&self) -> Option<u32> {
+        self.max_completion_tokens.or(self.max_tokens)
+    }
+
+    /// Whether the caller asked for a final usage-only chunk when streaming.
+    pub fn wants_stream_usage(&self) -> bool {
+        self.stream_options
+            .as_ref()
+            .and_then(|o| o.include_usage)
+            .unwrap_or(false)
+    }
+}
+
+/// `stream_options` object from the OpenAI API
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct StreamOptions {
+    /// When true, a final chunk carries the `usage` block (with
+    /// `choices: []`) before `[DONE]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_usage: Option<bool>,
 }
 
 /// Content can be a string or an array of content parts (multi-modal format).
