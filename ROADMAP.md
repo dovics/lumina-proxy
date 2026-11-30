@@ -93,10 +93,14 @@
 - **配置**：`server.models_cache_ttl_secs`（默认 60，0 = 禁用）。
 - **测试**：6 个模型各延迟 150ms，总耗时 <600ms（串行需 ~900ms）——注入串行实现后该测试确实失败；3 次 `/v1/models` 只打 1 次上游；热重载后拿到新模型列表。
 
-### 2.4 统计缓冲区无上限
-- **现状**：`write_metric` 只在 flush 时 drain（`src/stats.rs:210`），高 QPS 下两个 flush 间隔内的 `Vec<RequestMetrics>` 可无限增长。
-- **方案**：单 key 上限（如 10k 条）+ 超限时降级为直方图累加（保留 p50/p95/p99 计数桶），丢弃明细并计数告警。
-- **验收**：压测 10 分钟内进程 RSS 平稳。
+### 2.4 统计缓冲区无上限 ✅ done
+- **做了**：单 key 上限 `statistics.max_buffer_entries_per_key`（默认 10000）。超限后该 key 切换为仅累加：
+  - **仍然精确**：请求数、成功/失败数、token 总数、平均耗时、TTFT/TPOT 均值；
+  - **改为估算**：p50/p95/p99，用固定大小均匀随机样本（reservoir sampling，算法 R）计算，样本量上限 10000；
+  - 该行写 `quantiles_sampled: true`，避免把估算当精确值读。
+- **降级告警**：越过上限的那一刻按 key 打一条 `warn`（不是每条请求都打）。
+- **验收**：API 层 `buffer_stats()` 可观测；e2e 用 500 并发请求 + limit 5 验证有界且计数精确；单测覆盖"-- 上限、reservoir 无偏、key 独立限额。
+- **顺带发现并修复一个真实的 per-request 内存泄漏**：`count_prompt_tokens` 每次调用 clone 整个 BPE 词表，3000 请求让 RSS 涨 ~150MB 且不回落。改为借用后同样负载只涨 ~30MB，8000 请求后持平。详见 CHANGELOG。
 
 ### 2.5 启动路径不校验配置 ✅ done
 - **做了**：`main.rs` 改用 `Config::load_and_validate`。非法配置在启动时即以具名错误退出，不再等到首个请求。

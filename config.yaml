@@ -79,6 +79,11 @@ statistics:
   enabled: true
   stats_file: "./stats.jsonl"      # 聚合统计文件路径
   aggregation_interval_secs: 60   # 聚合间隔（秒）
+  # 单个 model+provider+upstream 在一个聚合周期内最多缓存多少条完整记录（默认 10000）。
+  # 超过后不再保留明细：请求数、token 总数、平均值仍然精确，
+  # 但 p50/p95/p99 改为从固定大小的均匀随机样本估算（该行会标 quantiles_sampled: true）。
+  # 这样无论流量多大，统计占用的内存都是有界的。
+  # max_buffer_entries_per_key: 10000
 
 # 路由配置
 # 同一个 model_name 可以配置多条路由：每条路由是一个 upstream，

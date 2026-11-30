@@ -244,8 +244,14 @@ pub async fn responses_handler(
         let request_builder = request_builder.header("Content-Type", "application/json");
 
         // Estimates for statistics: the native passthrough branch used to record
-        // nothing at all, so its traffic vanished from stats.jsonl.
-        let prompt_tokens = count_prompt_tokens(&convert_responses_to_chat(&req)) as u32;
+        // nothing at all, so its traffic vanished from stats.jsonl. Skip the
+        // work entirely when statistics are off — it is only ever used below.
+        let stats_enabled = state.stats_writer.load().is_some();
+        let prompt_tokens = if stats_enabled {
+            count_prompt_tokens(&convert_responses_to_chat(&req)) as u32
+        } else {
+            0
+        };
         let provider_label = format!("{:?}", route.provider_type).to_lowercase();
         let upstream_label = route.upstream_label().to_string();
         let stats_model = model.clone();

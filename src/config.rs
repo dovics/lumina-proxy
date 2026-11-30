@@ -279,6 +279,22 @@ pub struct StatisticsConfig {
     pub stats_file: Option<String>,
     /// Aggregation interval in seconds (default: 60)
     pub aggregation_interval_secs: Option<u64>,
+    /// Maximum full request records buffered per `model + provider + upstream`
+    /// before this flush interval (default 10000). Past that limit the buffer
+    /// keeps exact counts, token totals and averages, but estimates duration
+    /// quantiles from a fixed-size uniform sample, so memory stays bounded
+    /// however much traffic arrives. Lowering it trades quantile precision for
+    /// a smaller footprint.
+    #[serde(default)]
+    pub max_buffer_entries_per_key: Option<u64>,
+}
+
+impl StatisticsConfig {
+    /// Effective per-key buffer limit (default 10000), clamped to at least 1 so
+    /// a configured 0 cannot disable aggregation entirely.
+    pub fn effective_max_buffer_entries(&self) -> u64 {
+        self.max_buffer_entries_per_key.unwrap_or(10_000).max(1)
+    }
 }
 
 /// Default weight for a route when `weight` is not specified in config

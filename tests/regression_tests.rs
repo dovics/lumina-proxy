@@ -32,6 +32,7 @@ async fn aggregation_task_actually_writes_the_stats_file() {
         stats_file: Some(path.to_string_lossy().to_string()),
         // Short interval keeps the test fast; production default is 60s.
         aggregation_interval_secs: Some(1),
+        max_buffer_entries_per_key: None,
     };
 
     // Go through the *server's* construction path, not StatsWriter directly:
@@ -122,6 +123,7 @@ async fn disabled_statistics_writes_nothing() {
         enabled: false,
         stats_file: Some(path.to_string_lossy().to_string()),
         aggregation_interval_secs: Some(1),
+        max_buffer_entries_per_key: None,
     };
 
     let writer = StatsWriter::new(&config).await.unwrap();

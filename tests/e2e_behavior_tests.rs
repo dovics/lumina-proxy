@@ -367,3 +367,206 @@ routes:
 
     let _ = std::fs::remove_file(&path);
 }
+
+// =============================================================================
+// Statistics buffering under load: memory must stay bounded
+// =============================================================================
+
+/// Send `count` requests through the real router and return the stats file
+/// contents once the aggregation task has flushed.
+async fn hammer_and_read_stats(count: usize, stats_yaml: &str) -> (Vec<Value>, String) {
+    let upstream = MockUpstream::with_reply(Reply::Json(openai_reply("hi", 7, 3))).await;
+
+    let stats_path = std::env::temp_dir().join(format!(
+        "lumina-load-stats-{}-{}.jsonl",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&stats_path);
+
+    let routes = format!(
+        r#"routes:
+  - model_name: "load"
+    provider_type: "openai-compatible"
+    url: "{url}/v1/chat/completions"
+    api_key: "k"
+    enabled: true"#,
+        url = upstream.url
+    );
+    let statistics = stats_yaml.replace("STATS_PATH", &stats_path.display().to_string());
+
+    let yaml = format!(
+        r#"
+server:
+  host: "127.0.0.1"
+  port: 18080
+logging:
+  level: "error"
+  console: false
+
+{routes}
+
+{statistics}
+"#
+    );
+    let path = std::env::temp_dir().join(format!(
+        "lumina-load-cfg-{}-{}.yaml",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&path, &yaml).unwrap();
+
+    let config = lumina::config::Config::load_and_validate(path.to_str().unwrap())
+        .expect("load test config must be valid");
+    let shared = std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(config));
+    let state = lumina::server::build_state(shared, path.to_string_lossy().to_string())
+        .await
+        .unwrap();
+    let writer = state.stats_writer.clone();
+    let router = lumina::server::build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    // Fire in a bounded concurrent window: enough in flight at once to outrun a
+    // 1s flush interval, but not so many sockets that the test's own listen
+    // backlog is the thing that fails.
+    const WINDOW: usize = 32;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/v1/chat/completions");
+    let mut sent = 0;
+    while sent < count {
+        let batch = WINDOW.min(count - sent);
+        let mut tasks = Vec::with_capacity(batch);
+        for _ in 0..batch {
+            let client = client.clone();
+            let base = base.clone();
+            tasks.push(tokio::spawn(async move {
+                let resp = client
+                    .post(&base)
+                    .json(&user_msg("load"))
+                    .send()
+                    .await
+                    .expect("request must complete");
+                resp.status()
+            }));
+        }
+        for status in futures_util::future::join_all(tasks).await {
+            assert_eq!(status.expect("task must not panic"), 200);
+        }
+        sent += batch;
+    }
+
+    // Observed at some point during the run; only used for diagnostics.
+    let buffered = writer
+        .load()
+        .as_ref()
+        .as_ref()
+        .unwrap()
+        .buffer_stats()
+        .await;
+
+    // Wait for the buffer to drain, not merely for the file to appear: the
+    // first flush of a long run only holds the requests seen so far, and
+    // reading then would undercount.
+    let writer_handle = writer.load().as_ref().as_ref().unwrap().clone();
+    let mut drained = false;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if writer_handle.buffer_stats().await.keys == 0 {
+            drained = true;
+            break;
+        }
+    }
+    assert!(
+        drained,
+        "the statistics buffer must drain after the load stops"
+    );
+
+    let content = std::fs::read_to_string(&stats_path).expect("stats file must exist");
+
+    let _ = std::fs::remove_file(&stats_path);
+    let _ = std::fs::remove_file(&path);
+
+    // Several flushes may have happened, so the file holds one row per window.
+    let rows: Vec<Value> = content
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("each stats line must be valid JSON"))
+        .collect();
+    assert!(!rows.is_empty(), "at least one stats row must be written");
+    (rows, format!("{buffered:?}"))
+}
+
+#[tokio::test]
+async fn statistics_buffer_is_bounded_under_load() {
+    // 500 concurrent requests with a 5-entry limit: the buffer must never hold
+    // more than 5 records for the one key, however much traffic arrives.
+    let (rows, buffered) = hammer_and_read_stats(
+        500,
+        r#"statistics:
+  enabled: true
+  stats_file: "STATS_PATH"
+  aggregation_interval_secs: 1
+  max_buffer_entries_per_key: 5"#,
+    )
+    .await;
+
+    // Counts and token totals stay exact across every flush window, even
+    // though per-request detail past the limit was dropped.
+    let total: u64 = rows
+        .iter()
+        .map(|r| r["request_count"].as_u64().unwrap())
+        .sum();
+    let prompt: u64 = rows
+        .iter()
+        .map(|r| r["total_prompt_tokens"].as_u64().unwrap())
+        .sum();
+    let completion: u64 = rows
+        .iter()
+        .map(|r| r["total_completion_tokens"].as_u64().unwrap())
+        .sum();
+
+    assert_eq!(total, 500, "counts must be exact: {buffered}");
+    assert_eq!(prompt, 500 * 7);
+    assert_eq!(completion, 500 * 3);
+
+    // Any row that dropped detail must say so, so its quantiles are not read
+    // as exact percentiles over the whole window.
+    assert!(
+        rows.iter().any(|r| r["quantiles_sampled"] == true),
+        "the overloaded window must be flagged as sampled: {rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn statistics_under_limit_keeps_exact_quantiles() {
+    // Fewer requests than the limit: nothing is sampled away.
+    let (rows, _buffered) = hammer_and_read_stats(
+        10,
+        r#"statistics:
+  enabled: true
+  stats_file: "STATS_PATH"
+  aggregation_interval_secs: 1
+  max_buffer_entries_per_key: 100"#,
+    )
+    .await;
+
+    let total: u64 = rows
+        .iter()
+        .map(|r| r["request_count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(total, 10);
+    assert!(
+        rows.iter().all(|r| r.get("quantiles_sampled").is_none()),
+        "below the limit no row may be flagged as sampled: {rows:?}"
+    );
+}

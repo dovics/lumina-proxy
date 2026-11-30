@@ -401,6 +401,7 @@ mod tests {
                 enabled: false,
                 stats_file: None,
                 aggregation_interval_secs: None,
+                max_buffer_entries_per_key: None,
             },
             routes: vec![],
             retry: None,

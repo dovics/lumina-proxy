@@ -4,6 +4,33 @@ All notable changes to Lumina-Proxy are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Bounded statistics buffering** — each `model + provider + upstream` key
+  buffers at most `statistics.max_buffer_entries_per_key` full records per
+  aggregation window (default 10000). Past that limit the buffer keeps exact
+  request counts, success/error counts, token totals and averages, and
+  estimates duration quantiles from a fixed-size uniform random sample
+  (reservoir sampling) instead of every value. Such rows carry
+  `quantiles_sampled: true` so a reader never mistakes an estimate for an exact
+  percentile. Previously the buffer grew without limit between flushes: a busy
+  proxy with a 60s window could accumulate hundreds of thousands of records per
+  key and eventually exhaust memory.
+
+### Fixed
+
+- **Prompt token counting leaked memory on every request.** `count_prompt_tokens`
+  cloned the entire BPE vocabulary to count one prompt; the clone was dropped
+  but its tens of megabytes of resident memory were not returned to the OS.
+  Measured on a release build, 3000 requests grew RSS by ~150 MB, and it stayed
+  there — indistinguishable from a slow leak to anyone watching the process.
+  The tokenizer is now borrowed. The same 3000 requests now grow RSS by ~30 MB
+  and stay flat over 8000+ requests.
+- The `use_native_responses` passthrough counted prompt tokens for statistics
+  even when statistics were disabled; it now skips the work entirely.
+
 ## [0.3.0] - 2026-11-27
 
 ### Added
