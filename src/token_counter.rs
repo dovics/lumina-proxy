@@ -99,6 +99,7 @@ mod tests {
             tool_choice: None,
             response_format: None,
             reasoning_effort: None,
+            ..Default::default()
         };
 
         let first = count_prompt_tokens(&req);

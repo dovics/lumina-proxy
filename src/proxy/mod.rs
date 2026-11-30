@@ -13,6 +13,7 @@
 //! - `handlers`: HTTP handlers for proxy endpoints
 
 pub mod auth_headers;
+pub mod dropped_params;
 pub mod failover;
 pub mod handlers;
 pub mod messages;

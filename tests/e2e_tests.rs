@@ -670,3 +670,120 @@ async fn include_usage_does_not_overwrite_upstream_usage_with_estimates() {
     );
     assert_eq!(last["usage"]["prompt_tokens"], 34);
 }
+
+// =============================================================================
+// Dropped-parameter reporting over real HTTP
+// =============================================================================
+
+#[tokio::test]
+async fn anthropic_reports_dropped_params_in_a_response_header() {
+    let upstream = MockUpstream::with_reply(Reply::Json(anthropic_reply("hi", 1, 1))).await;
+    let routes = format!(
+        r#"routes:
+  - model_name: "m"
+    provider_type: "anthropic"
+    base_url: "{url}"
+    api_key: "k"
+    enabled: true"#,
+        url = upstream.url
+    );
+    let (server, _) = TestServer::start(&routes, "").await;
+
+    // `seed`, `logit_bias` and a made-up field: none of them exist upstream.
+    let resp = server
+        .chat_response(&json!({
+            "model": "m",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "seed": 1,
+            "logit_bias": { "50256": -100 },
+            "brand_new_param": { "x": 1 }
+        }))
+        .await;
+
+    assert_eq!(resp.status(), 200);
+    let header = resp
+        .headers()
+        .get("x-lumina-dropped-params")
+        .expect("the loss must be visible to the caller")
+        .to_str()
+        .expect("header is valid ASCII")
+        .to_string();
+
+    assert!(header.contains("seed"), "header: {header}");
+    assert!(header.contains("logit_bias"), "header: {header}");
+    assert!(
+        header.contains("brand_new_param"),
+        "an unknown field must be named too: {header}"
+    );
+}
+
+#[tokio::test]
+async fn passthrough_upstream_reports_no_dropped_params() {
+    let upstream = MockUpstream::with_reply(Reply::Json(openai_reply("hi", 1, 1))).await;
+    let routes = format!(
+        r#"routes:
+  - model_name: "m"
+    provider_type: "openai-compatible"
+    url: "{url}/v1/chat/completions"
+    api_key: "k"
+    enabled: true"#,
+        url = upstream.url
+    );
+    let (server, _) = TestServer::start(&routes, "").await;
+
+    let resp = server
+        .chat_response(&json!({
+            "model": "m",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "seed": 1,
+            "logit_bias": { "1": 1 }
+        }))
+        .await;
+
+    assert_eq!(resp.status(), 200);
+    assert!(
+        resp.headers().get("x-lumina-dropped-params").is_none(),
+        "an openai-compatible upstream forwards everything, so nothing was dropped"
+    );
+
+    // And the parameters really did reach the upstream.
+    let hit = upstream.only_request_at("/v1/chat/completions");
+    assert_eq!(hit.body["seed"], 1);
+    assert_eq!(hit.body["logit_bias"]["1"], 1);
+}
+
+#[tokio::test]
+async fn ollama_upstream_receives_sampling_params_inside_options() {
+    let upstream = MockUpstream::with_reply(Reply::Json(ollama_reply("hi", 2, 3))).await;
+    let routes = format!(
+        r#"routes:
+  - model_name: "m"
+    provider_type: "ollama"
+    base_url: "{url}"
+    api_key: "ollama"
+    enabled: true"#,
+        url = upstream.url
+    );
+    let (server, _) = TestServer::start(&routes, "").await;
+
+    let (status, _body) = server
+        .chat(json!({
+            "model": "m",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "temperature": 0.2,
+            "seed": 5,
+            "max_tokens": 64
+        }))
+        .await;
+
+    assert_eq!(status, 200);
+    let hit = upstream.only_request_at("/api/chat");
+    assert_eq!(hit.body["options"]["temperature"], 0.2);
+    assert_eq!(hit.body["options"]["seed"], 5);
+    assert_eq!(hit.body["options"]["num_predict"], 64);
+    assert!(
+        hit.body.get("temperature").is_none(),
+        "Ollama ignores top-level sampling fields: {}",
+        hit.body
+    );
+}

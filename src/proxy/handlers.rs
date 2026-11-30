@@ -88,7 +88,23 @@ pub async fn proxy_handler(
         "Routed request to weighted upstream"
     );
 
-    if is_streaming {
+    // Parameters this provider cannot express are reported rather than silently
+    // discarded; computed from the first candidate, which is what routing chose
+    // for the first attempt. A failover to a differently-typed upstream would
+    // change the answer, but the header still tells the caller that *something*
+    // was lost, which is the point.
+    let dropped = super::dropped_params::dropped_params_owned(&req, first.provider_type);
+    let dropped_header = super::dropped_params::report_header(&dropped);
+    if let Some((_, value)) = dropped_header.as_ref() {
+        tracing::debug!(
+            model = %model,
+            provider = ?first.provider_type,
+            dropped = %value,
+            "Request carries parameters this provider cannot honour"
+        );
+    }
+
+    let mut response = if is_streaming {
         // Both paths fail over across the model's other upstreams themselves.
         match handle_streaming(&state, req, &model).await {
             Ok(response) => response.into_response(),
@@ -100,7 +116,18 @@ pub async fn proxy_handler(
             Ok(response) => (StatusCode::OK, Json(response)).into_response(),
             Err(failure) => super::failover::failure_response(failure).into_response(),
         }
+    };
+
+    if let Some((name, value)) = dropped_header
+        && let (Ok(name), Ok(value)) = (
+            axum::http::HeaderName::try_from(name),
+            axum::http::HeaderValue::try_from(value),
+        )
+    {
+        response.headers_mut().insert(name, value);
     }
+
+    response
 }
 
 // =============================================================================

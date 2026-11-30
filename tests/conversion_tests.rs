@@ -39,11 +39,13 @@ fn test_openai_to_ollama_conversion() {
     assert_eq!(ollama_req.model, "llama3:8b");
     assert_eq!(ollama_req.messages[0].role, "user");
     assert_eq!(ollama_req.messages[0].content, "Hello!");
-    assert_eq!(ollama_req.temperature, Some(0.7));
-    assert_eq!(ollama_req.top_p, Some(0.9));
-    assert_eq!(ollama_req.num_predict, Some(100));
+    // Sampling settings belong in `options`; Ollama ignores them anywhere else.
+    let options = ollama_req.options.as_ref().expect("options present");
+    assert_eq!(options.temperature, Some(0.7));
+    assert_eq!(options.top_p, Some(0.9));
+    assert_eq!(options.num_predict, Some(100));
+    assert_eq!(options.stop, Some(vec!["<stop>".to_string()]));
     assert_eq!(ollama_req.stream, Some(true));
-    assert_eq!(ollama_req.stop, Some(vec!["<stop>".to_string()]));
 }
 
 #[test]

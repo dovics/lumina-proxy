@@ -76,7 +76,8 @@ fn ollama_receives_num_predict() {
     let mut req = base_req();
     req.max_completion_tokens = Some(2048);
     let out = convert_openai_to_ollama(&req);
-    assert_eq!(out.num_predict, Some(2048));
+    // Ollama reads `options.num_predict`; a top-level field is ignored.
+    assert_eq!(out.options.as_ref().unwrap().num_predict, Some(2048));
 }
 
 #[test]

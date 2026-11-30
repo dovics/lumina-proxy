@@ -581,16 +581,21 @@ statistics:
 
     /// POST a chat completion and return (status, parsed JSON).
     pub async fn chat(&self, body: Value) -> (StatusCode, Value) {
-        let resp = self
-            .client
-            .post(self.url("/v1/chat/completions"))
-            .json(&body)
-            .send()
-            .await
-            .expect("request must complete");
+        let resp = self.chat_response(&body).await;
         let status = resp.status();
         let value: Value = resp.json().await.unwrap_or(Value::Null);
         (status, value)
+    }
+
+    /// Like [`chat`](Self::chat), but hands back the whole response so a test
+    /// can read headers. Needed for anything the proxy reports out-of-band.
+    pub async fn chat_response(&self, body: &Value) -> reqwest::Response {
+        self.client
+            .post(self.url("/v1/chat/completions"))
+            .json(body)
+            .send()
+            .await
+            .expect("request must complete")
     }
 }
 

@@ -37,14 +37,26 @@ pub fn convert_openai_to_ollama(req: &OpenAIChatRequest) -> OllamaChatRequest {
             .collect()
     });
 
+    let options = OllamaOptions {
+        temperature: req.temperature,
+        top_p: req.top_p,
+        top_k: req.top_k,
+        num_predict: req.output_token_limit(),
+        seed: req.seed,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
+        stop: req.stop.clone(),
+    };
+
     OllamaChatRequest {
         model: req.model.clone(),
         messages,
-        temperature: req.temperature,
-        top_p: req.top_p,
-        num_predict: req.output_token_limit(),
+        options: if options.is_empty() {
+            None
+        } else {
+            Some(options)
+        },
         stream: req.stream,
-        stop: req.stop.clone(),
         tools,
     }
 }
@@ -158,6 +170,37 @@ pub fn convert_openai_to_anthropic(req: &OpenAIChatRequest) -> AnthropicChatRequ
             .collect()
     });
 
+    // OpenAI `tool_choice` -> Anthropic's differently-shaped object.
+    let tool_choice = req.tool_choice.as_ref().and_then(|tc| match tc {
+        OpenAIToolChoice::String(s) => match s.as_str() {
+            "auto" => Some(AnthropicToolChoice::Auto),
+            // OpenAI's "required" means "must call some tool"; Anthropic spells
+            // that "any". "none" has no Anthropic equivalent, so it is dropped
+            // (and reported by `dropped_params`).
+            "required" => Some(AnthropicToolChoice::Any),
+            _ => None,
+        },
+        OpenAIToolChoice::Object { function, .. } => Some(AnthropicToolChoice::Tool {
+            name: function.name.clone(),
+        }),
+    });
+
+    // `reasoning_effort` -> Anthropic extended thinking. The budgets are
+    // Anthropic's documented minimums; a caller asking for more reasoning gets
+    // a proportional budget rather than a silently ignored hint.
+    let thinking = req.reasoning_effort.as_deref().and_then(|effort| {
+        let budget = match effort {
+            "low" => 2048,
+            "medium" => 8192,
+            "high" => 16384,
+            _ => return None,
+        };
+        Some(AnthropicThinking {
+            type_: "enabled".to_string(),
+            budget_tokens: budget,
+        })
+    });
+
     AnthropicChatRequest {
         model: req.model.clone(),
         messages,
@@ -168,6 +211,9 @@ pub fn convert_openai_to_anthropic(req: &OpenAIChatRequest) -> AnthropicChatRequ
         stream: req.stream,
         stop_sequences: req.stop.clone(),
         tools,
+        top_k: req.top_k,
+        tool_choice,
+        thinking,
     }
 }
 
@@ -295,19 +341,24 @@ pub fn convert_openai_to_gemini(req: &OpenAIChatRequest) -> GeminiChatRequest {
         })
         .collect();
 
-    let generation_config = if req.temperature.is_some()
-        || req.top_p.is_some()
-        || req.output_token_limit().is_some()
-        || req.stop.is_some()
-    {
-        Some(GeminiGenerationConfig {
+    // Build the config first and keep it only when it carries something: an
+    // emptiness check per field would silently drop any field added later (a
+    // `top_k`-only request used to lose the whole block that way).
+    let generation_config = {
+        let config = GeminiGenerationConfig {
             temperature: req.temperature,
             top_p: req.top_p,
+            top_k: req.top_k,
             max_output_tokens: req.output_token_limit(),
             stop_sequences: req.stop.clone(),
-        })
-    } else {
-        None
+            candidate_count: req.n,
+            seed: req.seed,
+        };
+        if config == GeminiGenerationConfig::default() {
+            None
+        } else {
+            Some(config)
+        }
     };
 
     // Convert OpenAI tools to Gemini tools format

@@ -123,11 +123,14 @@
 - **顺带抓到并修掉一个更严重的旧 bug**：`is_first_chunk` 是**每次 poll** 的状态而非**每帧**，而一个 TCP 包里常有多帧 → 每一帧的 `usage` 都被本地估算覆写，上游真值（34/13/47）被毁成 1/0/1。改为帧处理完即翻转。
 - **验证**：真机 `deepseek-insightst` 收尾帧为上游真实 `34/13/47`，无重复覆盖帧；e2e 两条（合成路径 / 不覆盖路径）均带反向验证。
 
-### 3.3 请求参数覆盖不全 🟡 max_completion_tokens 已 done，其余待办
-- **已做**：`max_completion_tokens` 贯通全链路，入口 `output_token_limit()`（新字段优先、`max_tokens` 兜底），出口按 provider 映射（Ollama `num_predict`、Anthropic `max_tokens`、Gemini `maxOutputTokens`、openai-compatible 原样）。顺带修掉 Gemini `generationConfig` 只在 temperature/top_p/stop 存在时才生成、导致单独设长度上限被丢的问题。
-  真机验证：`max_completion_tokens: 64`/`2000` 分别精确得到 64/2000 completion tokens 且 `finish_reason: length`。
-- **仍待办**：`n`、`seed`、`logprobs`/`top_logprobs`、`logit_bias`、`parallel_tool_calls`、`user`/`metadata`/`store`、`prediction`。
-- **方案**：补齐字段 + 按 provider 能力表映射/丢弃，并在 `X-Lumina-Dropped-Params` 响应头或 debug 日志里标注被丢弃的字段（避免"以为生效"）。这是本次没做的部分——目前仍会静默丢弃。
+### 3.3 请求参数覆盖不全 ✅ done
+- **`max_completion_tokens`**：贯通全链路，入口 `output_token_limit()`（新字段优先、`max_tokens` 兜底），出口按 provider 映射（Ollama `num_predict`、Anthropic `max_tokens`、Gemini `maxOutputTokens`、openai-compatible 原样）。顺带修掉 Gemini `generationConfig` 只在 temperature/top_p/stop 存在时才生成、导致单独设长度上限被丢的问题。真机验证：`max_completion_tokens: 64`/`2000` 分别精确得到 64/2000 completion tokens 且 `finish_reason: length`。
+- **其余参数**：`n`、`seed`、`top_k`、`logprobs`/`top_logprobs`、`logit_bias`、`parallel_tool_calls`、`user`、`metadata`、`store`、`prediction`、`presence_penalty`/`frequency_penalty` 全部进入 `OpenAIChatRequest`；未识别字段由 `#[serde(flatten)] extra` 兜住，不再无声蒸发。
+- **按 provider 能力映射**（`src/proxy/dropped_params.rs`）：`n`→Gemini `candidateCount`；`seed`→Ollama/Gemini；`top_k`→Ollama/Gemini/Anthropic；`reasoning_effort`→Anthropic `thinking.budget_tokens`；`tool_choice`→Anthropic（`required`→`any`、对象→`Tool{name}`）；penalties→Ollama `options`。
+- **丢弃可观测**：做不到的参数写入 `X-Lumina-Dropped-Params` 响应头（逗号分隔）并打 debug 日志。`tool_choice: "none"` 这类"字段能映射但值无法表达"的情况单独标注。openai/openai-compatible 是原样透传，不产生该头。
+- **顺手修掉的旧 bug**：Ollama 的 `temperature`/`top_p`/`num_predict`/`stop` 原先发在**顶层**，而 Ollama 只读 `options.*`——所有采样参数实际一直无效。现改为 `options` 对象（`OllamaOptions`），> 测试 `ollama_puts_every_sampling_field_in_options` 断言 wire 上顶层不得出现这些键。
+- **测试**：`tests/capability_tests.rs` 18 条（解析、各 provider 出口 wire 格式、丢弃报告正误）+ `tests/e2e_tests.rs` 3 条（响应头端到端、透传 provider 无头且参数确实到达上游、Ollama 实收 `options`）。5 次反向注入全部被抓。
+- **遗留**：`logprobs`/`logit_bias` 目前对 openai-compatible 只是透传，不解析响应里的 `logprobs` 结构（保持原样返回，不影响使用）。
 
 ### 3.4 多模态（vision）当前被拍平
 - **现状**：`MessageContent::as_string()`（`src/types.rs:49`）只取数组里的 `text`，`image_url` 块被**丢弃**。`anthropic` 入站的 `"image"` 块也没有分支（`grep '"image"'` 为空）。
@@ -207,7 +210,7 @@
 |---|---|---|
 | **S0 ✅ 已完成** | 推 pending commit；切 `v0.2.0` 并打 tag；修 §1.1–§1.6 六个缺陷 | 五个端点路径（含 anthropic 入站与 native responses 双模式）端到端验证通过；统计三行落盘；clippy/test/fmt 全绿 |
 | **S1（v0.3.0）** | §3.1 e2e 基建 → §2.1 故障转移 → §2.2 超时 → §2.3 models 并发缓存 → §2.4/2.5 | 压测无挂死；failover 有 e2e 覆盖 |
-| **S2（v0.4.0）** | §3.2 usage 规范 → §3.3 参数补齐 → §3.4 多模态 → §3.5 Anthropic 补齐 → §3.6 embeddings | OpenAI/Anthropic 官方 SDK 直连无感 |
+| **S2（v0.4.0）** | §3.2 usage 规范 ✅ → §3.3 参数补齐 ✅ → §3.4 多模态 → §3.5 Anthropic 补齐 → §3.6 embeddings | OpenAI/Anthropic 官方 SDK 直连无感 |
 | **S3（v0.5.0）** | §4.1 metrics → §4.3 request id → §4.5/4.6 热重载与日志诚实性 → §5 分发 | Grafana 面板可查；ARM 有产物 |
 | **S4（v1.0）** | §6 多租户（先设计文档） | 设计评审通过后再拆实现 |
 

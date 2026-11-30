@@ -45,6 +45,41 @@ pub struct OpenAIChatRequest {
     pub response_format: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Number of independent completions to return.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub n: Option<u32>,
+    /// Sampling determinism hint. Only openai/openai-compatible honour it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    /// Whether to return log-probabilities. Passed through, not converted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_logprobs: Option<u32>,
+    /// Per-token bias map. No other provider has an equivalent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logit_bias: Option<serde_json::Value>,
+    /// Whether the model may issue several tool calls in one turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
+    /// End-user identifier, used by upstreams for abuse tracking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
+    /// Whether the upstream should persist the response for later retrieval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store: Option<bool>,
+    /// Speculative decoding hints (predicted output).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prediction: Option<serde_json::Value>,
+    /// Anthropic's nucleus/top-k pair; OpenAI has no top_k.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    /// Anything else the caller sent. Captured so the proxy can *report* what it
+    /// had to drop instead of letting it vanish invisibly.
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl OpenAIChatRequest {
@@ -288,23 +323,49 @@ pub struct OpenAIModelsListResponse {
 // Ollama - Native Types
 // =============================================================================
 
-/// Ollama chat completion request
+/// Ollama chat completion request.
+///
+/// Sampling parameters belong in `options`, not at the top level: Ollama reads
+/// `options.num_predict`, `options.temperature` and `options.top_p`, and
+/// silently ignores them anywhere else. They used to be emitted as siblings of
+/// `model`, which meant every sampling setting was discarded in practice.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OllamaChatRequest {
     pub model: String,
     pub messages: Vec<OllamaMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<OllamaOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<OllamaTool>>,
+}
+
+/// The `options` object of an Ollama request
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct OllamaOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub num_predict: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub stream: Option<bool>,
+    pub seed: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<OllamaTool>>,
+}
+
+impl OllamaOptions {
+    pub fn is_empty(&self) -> bool {
+        *self == OllamaOptions::default()
+    }
 }
 
 /// A single message in an Ollama chat conversation
@@ -401,6 +462,36 @@ pub struct AnthropicChatRequest {
     pub stop_sequences: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<AnthropicTool>>,
+    /// Anthropic's own top-k sampling knob; OpenAI has no equivalent, so it is
+    /// only forwarded when the caller sent `top_k` explicitly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<AnthropicToolChoice>,
+    /// Anthropic extended-thinking budget. Mapped from `reasoning_effort` so a
+    /// caller who asks for deeper reasoning actually gets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<AnthropicThinking>,
+}
+
+/// Anthropic `tool_choice` object
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type")]
+pub enum AnthropicToolChoice {
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "any")]
+    Any,
+    #[serde(rename = "tool")]
+    Tool { name: String },
+}
+
+/// Anthropic `thinking` configuration
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AnthropicThinking {
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub budget_tokens: u32,
 }
 
 /// A single message in an Anthropic conversation
@@ -655,7 +746,7 @@ pub struct GeminiPart {
 }
 
 /// Generation configuration for Gemini
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct GeminiGenerationConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -663,9 +754,15 @@ pub struct GeminiGenerationConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_sequences: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
 }
 
 /// Gemini chat completion response (non-streaming)

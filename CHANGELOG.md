@@ -21,6 +21,21 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `max_tokens`, Gemini `maxOutputTokens`, Ollama `num_predict`, and travels
   verbatim for openai-compatible; `max_tokens` remains the fallback.
 
+- **Requests are no longer narrowed silently.** `n`, `seed`, `top_k`,
+  `logprobs`, `top_logprobs`, `logit_bias`, `parallel_tool_calls`, `user`,
+  `metadata`, `store`, `prediction`, `presence_penalty` and `frequency_penalty`
+  are now part of `OpenAIChatRequest`; unknown fields are captured by a
+  `#[serde(flatten)]` map instead of vanishing at deserialization. Each is
+  mapped to the providers that have an equivalent — `n` to Gemini's
+  `candidateCount`, `seed` to Ollama and Gemini, `top_k` to Ollama, Gemini and
+  Anthropic, `reasoning_effort` to an Anthropic thinking budget, `tool_choice`
+  to Anthropic's object (`required` becomes `any`), penalties to Ollama's
+  `options` — and every parameter that a provider cannot express is reported in
+  an `X-Lumina-Dropped-Params` response header and a debug log. A caller can now
+  tell a request that was honoured from one the proxy had to narrow; before,
+  both looked identical. `openai` and `openai-compatible` upstreams receive the
+  body verbatim and never set the header.
+
 - **Bounded statistics buffering** — each `model + provider + upstream` key
   buffers at most `statistics.max_buffer_entries_per_key` full records per
   aggregation window (default 10000). Past that limit the buffer keeps exact
@@ -42,7 +57,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   clears after the first frame.
 - **Gemini dropped the output limit when nothing else was configured.** The
   `generationConfig` object was only built when temperature, top_p or stop were
-  present, so a request that set only `max_completion_tokens` lost it entirely.
+  present, so a request that set only `max_completion_tokens` lost it entirely,
+  and the same bug later swallowed a `top_k`-only request. The block is now
+  built first and kept whenever it carries any field.
+- **Ollama ignored every sampling parameter.** `temperature`, `top_p`,
+  `num_predict` and `stop` were serialized as siblings of `model`, but Ollama
+  reads them from `options` — so a request that set a temperature, a top_p and
+  an output limit had none of the three take effect, with no error anywhere.
+  They now travel in the `options` object.
 
 - **Prompt token counting leaked memory on every request.** `count_prompt_tokens`
   cloned the entire BPE vocabulary to count one prompt; the clone was dropped

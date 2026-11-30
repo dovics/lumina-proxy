@@ -146,7 +146,9 @@ async fn client_error_is_not_retried() {
     );
     let (server, _) = TestServer::start(&routes, "").await;
 
-    for _ in 0..15 {
+    // 40 draws at p=1/5 makes "the picky upstream is never chosen" a 1-in-8000
+    // event. At 15 draws it was 3.5%, which flaked roughly every 30 CI runs.
+    for _ in 0..40 {
         let (_status, _body) = server.chat(user_msg("m")).await;
     }
 
