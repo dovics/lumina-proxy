@@ -118,16 +118,16 @@
 - **反向验证**：把 v0.2.0 修的 4 个 bug 逐个重新注入，确认测试各自失败——这套基建不是摆设。
 - **顺带抓到 1 个新 bug**：非流式统计用本地 tiktoken 估算 prompt tokens（记为 1），而响应体里上游真实值是 11。已改为优先用上游 `usage`。
 
-### 3.2 流式 usage 语义不符合 OpenAI 规范
-- **现状**：`streaming.rs:416` 只在**第一个** chunk 里塞 `usage`，且 `completion_tokens: 0`；结尾只发 `data: [DONE]`。客户端传 `stream_options.include_usage` 会被直接丢弃（`OpenAIChatRequest` 无该字段）。
-- **方案**：解析 `stream_options.include_usage`；命中时在 `[DONE]` 前补一个 `choices: []` + 完整 `usage` 的收尾 chunk；无请求时保持现状（兼容性最优）。
-- **验收**：OpenAI 官方 SDK 开启 `include_usage` 能拿到最终 token 数。
+### 3.2 流式 usage 语义不符合 OpenAI 规范 ✅ 已 done（2026-11-30）
+- **已做**：解析 `stream_options.include_usage`；上游**未**给 usage 时，在 `[DONE]` 前补 `choices: []` 收尾块；上游已给（openai-compatible 透传）则不再合成，真值优先。
+- **顺带抓到并修掉一个更严重的旧 bug**：`is_first_chunk` 是**每次 poll** 的状态而非**每帧**，而一个 TCP 包里常有多帧 → 每一帧的 `usage` 都被本地估算覆写，上游真值（34/13/47）被毁成 1/0/1。改为帧处理完即翻转。
+- **验证**：真机 `deepseek-insightst` 收尾帧为上游真实 `34/13/47`，无重复覆盖帧；e2e 两条（合成路径 / 不覆盖路径）均带反向验证。
 
-### 3.3 请求参数覆盖不全
-- **现状**：`OpenAIChatRequest`（`src/types.rs:12`）只有 11 个字段。以下被静默丢弃：
-  `max_completion_tokens`（新模型的长度限制，最影响体验）、`n`、`seed`、`logprobs`/`top_logprobs`、`logit_bias`、`parallel_tool_calls`、`user`/`metadata`/`store`、`response_format`（仅 Responses 侧用，Chat 侧不生效）、`prediction`。
-- **方案**：补齐字段 + 按 provider 能力表映射/丢弃，并在 `X-Lumina-Dropped-Params` 响应头或 debug 日志里标注被丢弃的字段（避免"以为生效"）。
-- **验收**：`max_completion_tokens` 在 5 个 provider 上都以正确字段名送达（Anthropic `max_tokens`、Gemini `maxOutputTokens`、Ollama `num_predict`）。
+### 3.3 请求参数覆盖不全 🟡 max_completion_tokens 已 done，其余待办
+- **已做**：`max_completion_tokens` 贯通全链路，入口 `output_token_limit()`（新字段优先、`max_tokens` 兜底），出口按 provider 映射（Ollama `num_predict`、Anthropic `max_tokens`、Gemini `maxOutputTokens`、openai-compatible 原样）。顺带修掉 Gemini `generationConfig` 只在 temperature/top_p/stop 存在时才生成、导致单独设长度上限被丢的问题。
+  真机验证：`max_completion_tokens: 64`/`2000` 分别精确得到 64/2000 completion tokens 且 `finish_reason: length`。
+- **仍待办**：`n`、`seed`、`logprobs`/`top_logprobs`、`logit_bias`、`parallel_tool_calls`、`user`/`metadata`/`store`、`prediction`。
+- **方案**：补齐字段 + 按 provider 能力表映射/丢弃，并在 `X-Lumina-Dropped-Params` 响应头或 debug 日志里标注被丢弃的字段（避免"以为生效"）。这是本次没做的部分——目前仍会静默丢弃。
 
 ### 3.4 多模态（vision）当前被拍平
 - **现状**：`MessageContent::as_string()`（`src/types.rs:49`）只取数组里的 `text`，`image_url` 块被**丢弃**。`anthropic` 入站的 `"image"` 块也没有分支（`grep '"image"'` 为空）。

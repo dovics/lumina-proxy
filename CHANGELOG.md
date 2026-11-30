@@ -8,6 +8,19 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **`stream_options.include_usage` is honoured.** Clients that ask for a final
+  usage chunk now get the OpenAI-mandated `choices: []` summary before
+  `[DONE]`. When the upstream already reports usage (openai-compatible
+  passthrough), the proxy stays silent rather than appending a second,
+  estimate-based summary — a real count always wins over a local estimate.
+- **`max_completion_tokens` is forwarded.** The field current OpenAI models read
+  for output length was absent from `OpenAIChatRequest`, so serde discarded it
+  and the upstream applied its own default. That is a silent failure with a
+  nasty symptom on reasoning models: the thinking chain consumes the default
+  budget and the client receives an empty message. It now maps to Anthropic
+  `max_tokens`, Gemini `maxOutputTokens`, Ollama `num_predict`, and travels
+  verbatim for openai-compatible; `max_tokens` remains the fallback.
+
 - **Bounded statistics buffering** — each `model + provider + upstream` key
   buffers at most `statistics.max_buffer_entries_per_key` full records per
   aggregation window (default 10000). Past that limit the buffer keeps exact
@@ -20,6 +33,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   key and eventually exhaust memory.
 
 ### Fixed
+
+- **Streaming usage was overwritten with estimates on every frame.**
+  `is_first_chunk` was tracked per poll instead of per frame, and several frames
+  usually arrive in a single TCP read. Every frame therefore had its `usage`
+  replaced by the local tokenizer's estimate, destroying the upstream's real
+  counts (an upstream reporting 34/13/47 was served as 1/0/1). The flag now
+  clears after the first frame.
+- **Gemini dropped the output limit when nothing else was configured.** The
+  `generationConfig` object was only built when temperature, top_p or stop were
+  present, so a request that set only `max_completion_tokens` lost it entirely.
 
 - **Prompt token counting leaked memory on every request.** `count_prompt_tokens`
   cloned the entire BPE vocabulary to count one prompt; the clone was dropped
