@@ -82,11 +82,14 @@ async fn aggregation_task_actually_writes_the_stats_file() {
         .await
         .unwrap();
 
-    // Wait up to ~3s for the interval tick to fire.
+    // Wait up to ~3s for the interval tick to fire. Require a trailing
+    // newline so a read racing the line-by-line flush cannot observe a torn
+    // row.
     let mut found = None;
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if let Ok(content) = std::fs::read_to_string(&path)
+            && content.ends_with('\n')
             && !content.trim().is_empty()
         {
             found = Some(content);

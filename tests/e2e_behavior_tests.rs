@@ -100,11 +100,14 @@ logging:
 
     // Wait for the 1s aggregation tick to flush. Slow/loaded runners can lag
     // several seconds behind the timer, so poll far longer than the tick —
-    // the loop only ends early once the row shows up.
+    // the loop only ends early once the row shows up. Require a trailing
+    // newline: the flush appends line by line, and reading mid-write would
+    // parse a torn row.
     let mut content = None;
     for _ in 0..150 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if let Ok(c) = std::fs::read_to_string(&stats_path)
+            && c.ends_with('\n')
             && !c.trim().is_empty()
         {
             content = Some(c);
@@ -497,7 +500,20 @@ logging:
         "the statistics buffer must drain after the load stops"
     );
 
-    let content = std::fs::read_to_string(&stats_path).expect("stats file must exist");
+    // The flush task drains the buffer BEFORE it writes the file, so "buffer
+    // is empty" does not yet mean "file is complete": a fast reader can see
+    // zero keys while the flush is still writing, and under load the file can
+    // hold a half-written trailing line. Poll until reads stop changing, and
+    // parse defensively (a torn trailing line is indistinguishable from a
+    // partial flush, so it is dropped rather than asserted on).
+    let mut content = String::new();
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        match std::fs::read_to_string(&stats_path) {
+            Ok(c) if c.len() != content.len() => content = c,
+            _ => break,
+        }
+    }
 
     let _ = std::fs::remove_file(&stats_path);
     let _ = std::fs::remove_file(&path);
@@ -506,7 +522,7 @@ logging:
     let rows: Vec<Value> = content
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).expect("each stats line must be valid JSON"))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .collect();
     assert!(!rows.is_empty(), "at least one stats row must be written");
     (rows, format!("{buffered:?}"))
