@@ -84,8 +84,8 @@ pub fn dropped_params(req: &OpenAIChatRequest, provider: ProviderType) -> Vec<&'
         }
         ProviderType::Anthropic => {
             // Anthropic has no logprobs, no per-token bias, no seed, and no
-            // response persistence. `top_k` and `tool_choice` are mapped, and
-            // `reasoning_effort` becomes a thinking budget.
+            // response persistence. `top_k`, `tool_choice`, `metadata` and
+            // `reasoning_effort` are mapped.
             if req.logprobs.is_some() {
                 dropped.push("logprobs");
             }
@@ -103,9 +103,6 @@ pub fn dropped_params(req: &OpenAIChatRequest, provider: ProviderType) -> Vec<&'
             }
             if req.user.is_some() {
                 dropped.push("user");
-            }
-            if req.metadata.is_some() {
-                dropped.push("metadata");
             }
             if req.store.is_some() {
                 dropped.push("store");

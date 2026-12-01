@@ -197,6 +197,215 @@ fn anthropic_request_serializes_wire_shape() {
     assert!(wire["messages"].as_array().unwrap().len() == 1);
 }
 
+/// A Claude Code style inbound Messages request with thinking, top_k,
+/// metadata and a named tool_choice — the payload shapes §3.5 must not lose.
+const ANTHROPIC_INBOUND_FULL: &str = r#"{
+  "model": "claude-sonnet-4-5",
+  "max_tokens": 16000,
+  "top_k": 20,
+  "metadata": { "user_id": "user_abc" },
+  "thinking": { "type": "enabled", "budget_tokens": 8000 },
+  "tool_choice": { "type": "tool", "name": "get_weather" },
+  "tools": [{
+    "name": "get_weather",
+    "description": "Get weather",
+    "input_schema": { "type": "object", "properties": { "city": { "type": "string" } } }
+  }],
+  "messages": [{ "role": "user", "content": "Weather in Paris?" }]
+}"#;
+
+#[test]
+fn anthropic_inbound_thinking_top_k_metadata_tool_choice_survive() {
+    let req: AnthropicMessagesRequest =
+        serde_json::from_str(ANTHROPIC_INBOUND_FULL).expect("must parse a real Claude Code body");
+    let chat =
+        lumina::convert::convert_anthropic_messages_to_chat(&req).expect("conversion must succeed");
+
+    // top_k and metadata ride the internal request.
+    assert_eq!(
+        chat.top_k,
+        Some(20),
+        "top_k must not be dropped at the door"
+    );
+    assert_eq!(
+        chat.metadata.as_ref().and_then(|m| m.get("user_id")),
+        Some(&serde_json::json!("user_abc")),
+        "metadata must not be dropped at the door"
+    );
+    // thinking enabled → reasoning_effort so reasoning upstreams think.
+    assert_eq!(chat.reasoning_effort.as_deref(), Some("medium"));
+    // named tool_choice → the OpenAI object shape.
+    assert_eq!(
+        chat.tool_choice,
+        Some(OpenAIToolChoice::Object {
+            type_: "function".to_string(),
+            function: lumina::types::OpenAIToolChoiceFunction {
+                name: "get_weather".to_string()
+            }
+        })
+    );
+
+    // And the full outbound wire shape toward an Anthropic upstream keeps all
+    // of it: top_k, metadata, thinking budget, named tool_choice.
+    let wire =
+        serde_json::to_value(lumina::convert::convert_openai_to_anthropic(&chat).unwrap()).unwrap();
+    assert_eq!(wire["top_k"], 20);
+    assert_eq!(wire["metadata"]["user_id"], "user_abc");
+    assert_eq!(wire["thinking"]["type"], "enabled");
+    assert!(
+        wire["thinking"]["budget_tokens"].as_u64().unwrap() >= 1024,
+        "the thinking budget must be usable, got {wire}"
+    );
+    assert_eq!(wire["tool_choice"]["type"], "tool");
+    assert_eq!(wire["tool_choice"]["name"], "get_weather");
+}
+
+#[test]
+fn anthropic_inbound_disabled_thinking_stays_off() {
+    let raw = r#"{
+        "model": "m", "max_tokens": 100,
+        "thinking": { "type": "disabled" },
+        "messages": [{ "role": "user", "content": "hi" }]
+    }"#;
+    let req: AnthropicMessagesRequest = serde_json::from_str(raw).unwrap();
+    let chat = lumina::convert::convert_anthropic_messages_to_chat(&req).unwrap();
+    assert!(
+        chat.reasoning_effort.is_none(),
+        "thinking disabled must not turn reasoning on"
+    );
+}
+
+#[test]
+fn anthropic_inbound_thinking_block_marks_reasoning() {
+    // An assistant turn replayed with its reasoning (what Claude Code sends on
+    // tool-use follow-ups) must signal "this conversation thinks".
+    let raw = r#"{
+        "model": "m", "max_tokens": 100,
+        "messages": [
+            { "role": "user", "content": "hi" },
+            { "role": "assistant", "content": [
+                { "type": "thinking", "thinking": "Because...", "signature": "sig" },
+                { "type": "text", "text": "Hello" }
+            ]},
+            { "role": "user", "content": "more" }
+        ]
+    }"#;
+    let req: AnthropicMessagesRequest = serde_json::from_str(raw).unwrap();
+    let chat = lumina::convert::convert_anthropic_messages_to_chat(&req).unwrap();
+    assert_eq!(chat.reasoning_effort.as_deref(), Some("medium"));
+    // The replayed text must still be there.
+    let assistant = &chat.messages[1];
+    assert_eq!(assistant.role, "assistant");
+    assert!(
+        assistant
+            .content
+            .as_ref()
+            .map(|c| c.as_string())
+            .unwrap_or_default()
+            .contains("Hello"),
+        "text of a thinking turn must survive: {assistant:?}"
+    );
+}
+
+#[test]
+fn anthropic_cache_control_system_blocks_reach_anthropic_upstream() {
+    // Claude Code sends block-form system prompts with cache_control; only an
+    // Anthropic upstream can honour it, so the blocks must round-trip.
+    let raw = r#"{
+        "model": "m", "max_tokens": 100,
+        "system": [
+            { "type": "text", "text": "You are terse.", "cache_control": { "type": "ephemeral" } }
+        ],
+        "messages": [{ "role": "user", "content": "hi" }]
+    }"#;
+    let req: AnthropicMessagesRequest = serde_json::from_str(raw).unwrap();
+    let chat = lumina::convert::convert_anthropic_messages_to_chat(&req).unwrap();
+
+    let wire =
+        serde_json::to_value(lumina::convert::convert_openai_to_anthropic(&chat).unwrap()).unwrap();
+    let blocks = wire["system"].as_array().expect("block-form system");
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[0]["text"], "You are terse.");
+    assert_eq!(blocks[0]["cache_control"]["type"], "ephemeral");
+}
+
+#[test]
+fn anthropic_tool_conversation_round_trips_through_proxy() {
+    // A multi-turn tool conversation (Claude Code mid-task) sent to an
+    // Anthropic upstream must keep tool_use / tool_result on the wire.
+    let raw = r#"{
+        "model": "m", "max_tokens": 100,
+        "tools": [{
+            "name": "get_weather", "description": "d",
+            "input_schema": { "type": "object" }
+        }],
+        "messages": [
+            { "role": "user", "content": "Weather?" },
+            { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": { "city": "Paris" } }
+            ]},
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "toolu_1", "content": "18C sunny" }
+            ]}
+        ]
+    }"#;
+    let req: AnthropicMessagesRequest = serde_json::from_str(raw).unwrap();
+    let chat = lumina::convert::convert_anthropic_messages_to_chat(&req).unwrap();
+    let wire =
+        serde_json::to_value(lumina::convert::convert_openai_to_anthropic(&chat).unwrap()).unwrap();
+
+    let assistant = &wire["messages"][1];
+    assert_eq!(assistant["content"][0]["type"], "tool_use");
+    assert_eq!(assistant["content"][0]["id"], "toolu_1");
+    assert_eq!(assistant["content"][0]["name"], "get_weather");
+    assert_eq!(assistant["content"][0]["input"]["city"], "Paris");
+
+    let result = &wire["messages"][2];
+    assert_eq!(result["role"], "user", "tool_result rides a user message");
+    assert_eq!(result["content"][0]["type"], "tool_result");
+    assert_eq!(result["content"][0]["tool_use_id"], "toolu_1");
+    assert_eq!(result["content"][0]["content"], "18C sunny");
+}
+
+#[test]
+fn anthropic_inbound_tool_choice_any_maps_to_required() {
+    let raw = r#"{
+        "model": "m", "max_tokens": 100,
+        "tool_choice": { "type": "any" },
+        "messages": [{ "role": "user", "content": "hi" }]
+    }"#;
+    let req: AnthropicMessagesRequest = serde_json::from_str(raw).unwrap();
+    let chat = lumina::convert::convert_anthropic_messages_to_chat(&req).unwrap();
+    assert_eq!(
+        chat.tool_choice,
+        Some(OpenAIToolChoice::String("required".to_string()))
+    );
+    // and back out toward Anthropic it is `any` again.
+    let wire =
+        serde_json::to_value(lumina::convert::convert_openai_to_anthropic(&chat).unwrap()).unwrap();
+    assert_eq!(wire["tool_choice"]["type"], "any");
+}
+
+#[test]
+fn anthropic_inbound_wire_system_and_stream_chunks() {
+    // Real Anthropic SSE: id/model live on message_start only. Frames without
+    // them used to fail parsing entirely.
+    let frame: AnthropicStreamChunk = serde_json::from_str(
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Hmm"}}"#,
+    )
+    .expect("a content_block_delta frame without id/model must parse");
+    let thinking = frame.delta.as_ref().and_then(|d| d.thinking.clone());
+    assert_eq!(thinking, Some("Hmm".to_string()));
+
+    let openai = lumina::convert::convert_anthropic_stream_chunk_to_openai(&frame, 1, "m");
+    assert_eq!(
+        openai.choices[0].delta.reasoning.as_deref(),
+        Some("Hmm"),
+        "thinking deltas surface as reasoning deltas"
+    );
+    assert_eq!(openai.choices[0].delta.content, None);
+}
+
 // =============================================================================
 // Ollama
 // =============================================================================

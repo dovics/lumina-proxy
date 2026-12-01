@@ -276,10 +276,14 @@ pub fn convert_ollama_stream_chunk_to_openai(
 /// their media type, http(s) URLs cannot be represented in Anthropic's API
 /// (it has no URL-image form) and are an explicit error. Text and images of
 /// one message keep their relative order, which multi-modal prompts rely on.
+/// Tool turns are translated too — assistant `tool_calls` become `tool_use`
+/// blocks and `tool` role messages become `tool_result` blocks — because a
+/// multi-turn tool conversation sent to an Anthropic upstream loses every
+/// tool call otherwise: the upstream answers as if no tool had ever run.
 pub fn convert_openai_to_anthropic(
     req: &OpenAIChatRequest,
 ) -> Result<AnthropicChatRequest, ProxyError> {
-    let mut system: Option<String> = None;
+    let mut system: Option<AnthropicSystemPrompt> = None;
     let mut messages = Vec::new();
 
     // Extract system message to top-level system field as required by Anthropic API
@@ -292,25 +296,92 @@ pub fn convert_openai_to_anthropic(
                         .to_string(),
                 ));
             }
-            system = Some(text);
-        } else {
-            let (text, images) = message_text_and_images(msg.content.as_ref())?;
-            // Text-only messages keep the plain-string shape the API has always
-            // accepted; only images force the block-array form.
-            let content = if images.is_empty() {
-                AnthropicMessageContent::Text(text)
+            // A system message that arrived as raw block parts — round-tripped
+            // from an Anthropic client by the inbound direction, carrying
+            // `cache_control` — is re-emitted as those exact blocks. Plain text
+            // keeps the plain-string shape the API has always accepted.
+            if let Some(MessageContent::Array(parts)) = msg.content.as_ref()
+                && parts.iter().any(|p| p.get("cache_control").is_some())
+            {
+                system = Some(AnthropicSystemPrompt::Blocks(parts.clone()));
             } else {
-                let mut blocks: Vec<serde_json::Value> = Vec::new();
+                system = Some(AnthropicSystemPrompt::Text(text));
+            }
+        } else {
+            let mut blocks: Vec<serde_json::Value> = Vec::new();
+
+            // Assistant tool calls become `tool_use` blocks.
+            if let Some(tool_calls) = &msg.tool_calls {
+                for tc in tool_calls {
+                    let function = tc.function.as_ref();
+                    let name = function.and_then(|f| f.name.as_deref()).unwrap_or_default();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let arguments = function
+                        .and_then(|f| f.arguments.as_deref())
+                        .unwrap_or_default();
+                    let input: serde_json::Value =
+                        serde_json::from_str(arguments).unwrap_or_else(|_| serde_json::json!({}));
+                    blocks.push(serde_json::json!({
+                        "type": "tool_use",
+                        "id": tc.id.clone().unwrap_or_else(|| {
+                            format!("toolu_{}", current_timestamp())
+                        }),
+                        "name": name,
+                        "input": input
+                    }));
+                }
+            }
+
+            if msg.role == "tool" {
+                // A tool result follows its assistant tool_use; Anthropic wants
+                // it as a user-carried `tool_result` block.
+                let (text, images) = message_text_and_images(msg.content.as_ref())?;
+                if !images.is_empty() {
+                    return Err(ProxyError::UnsupportedContent(
+                        "tool result carries image content; Anthropic tool_result blocks are text-only"
+                            .to_string(),
+                    ));
+                }
+                blocks.push(serde_json::json!({
+                    "type": "tool_result",
+                    "tool_use_id": msg.tool_call_id.clone().unwrap_or_default(),
+                    "content": text
+                }));
+            } else {
+                let (text, images) = message_text_and_images(msg.content.as_ref())?;
                 if !text.is_empty() {
                     blocks.push(serde_json::json!({ "type": "text", "text": text }));
                 }
                 for image in images {
                     blocks.push(anthropic_image_block(&image)?);
                 }
+            }
+
+            // Text-only messages keep the plain-string shape the API has always
+            // accepted; only tool turns and images force the block-array form.
+            let content = if blocks.len() == 1
+                && blocks[0].get("type").and_then(|t| t.as_str()) == Some("text")
+            {
+                AnthropicMessageContent::Text(
+                    blocks[0]
+                        .get("text")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            } else if blocks.is_empty() {
+                AnthropicMessageContent::Text(String::new())
+            } else {
                 AnthropicMessageContent::Blocks(blocks)
             };
             messages.push(AnthropicMessage {
-                role: msg.role.clone(),
+                role: if msg.role == "tool" {
+                    "user".to_string()
+                } else {
+                    msg.role.clone()
+                },
                 content,
             });
         }
@@ -365,7 +436,7 @@ pub fn convert_openai_to_anthropic(
         };
         Some(AnthropicThinking {
             type_: "enabled".to_string(),
-            budget_tokens: budget,
+            budget_tokens: Some(budget),
         })
     });
 
@@ -382,6 +453,7 @@ pub fn convert_openai_to_anthropic(
         top_k: req.top_k,
         tool_choice,
         thinking,
+        metadata: req.metadata.clone(),
     })
 }
 
@@ -452,12 +524,21 @@ pub fn convert_anthropic_to_openai(
 }
 
 /// Convert an Anthropic streaming chunk to OpenAI-format
+/// Convert an Anthropic streaming chunk to OpenAI-format
+///
+/// Real Anthropic SSE frames only sometimes carry text: `content_block_delta`
+/// frames carry the payload, `message_delta` the stop reason, and
+/// `content_block_start` / `ping` / `content_block_stop` frames carry none.
+/// Frames with nothing convertible yield an empty delta chunk instead of a
+/// parse error, so a real Anthropic stream no longer has half its frames
+/// discarded as unparseable.
 pub fn convert_anthropic_stream_chunk_to_openai(
     chunk: &AnthropicStreamChunk,
     created: u64,
     model: &str,
 ) -> OpenAIStreamChunk {
     let text = chunk.delta.as_ref().and_then(|d| d.text.clone());
+    let thinking = chunk.delta.as_ref().and_then(|d| d.thinking.clone());
     let stop_reason = chunk
         .delta
         .as_ref()
@@ -485,6 +566,9 @@ pub fn convert_anthropic_stream_chunk_to_openai(
                     None
                 },
                 content: text,
+                // Extended-thinking deltas surface as OpenAI reasoning deltas;
+                // clients that ignore the field simply skip it.
+                reasoning: thinking,
                 ..Default::default()
             },
             finish_reason,
@@ -1149,16 +1233,49 @@ pub fn convert_anthropic_messages_to_chat(
     req: &AnthropicMessagesRequest,
 ) -> Result<OpenAIChatRequest, ProxyError> {
     let mut messages: Vec<OpenAIMessage> = Vec::new();
+    // `thinking` blocks (an assistant turn replayed with its reasoning) and the
+    // top-level `thinking` config both feed the same signal: the request wants
+    // reasoning. The exact budget cannot survive the OpenAI-shaped intermediate
+    // format, so it quantizes up to an effort tier at the end of this function.
+    let mut thinking_seen = false;
 
     if let Some(system) = &req.system {
         let text = system.as_text();
-        if !text.trim().is_empty() {
-            messages.push(OpenAIMessage {
+        // Block-form system prompts often carry `cache_control` annotations,
+        // which only an Anthropic upstream can honour. Keep those blocks raw in
+        // the system message so the outbound Anthropic direction re-emits them
+        // verbatim; everything else flattens to text as before.
+        let keep_blocks = match system {
+            AnthropicSystemPrompt::Blocks(blocks)
+                if blocks.iter().any(|b| b.get("cache_control").is_some()) =>
+            {
+                Some(blocks.clone())
+            }
+            _ => None,
+        };
+        match keep_blocks {
+            Some(blocks) => messages.push(OpenAIMessage {
                 role: "system".to_string(),
-                content: Some(MessageContent::String(text)),
+                content: Some(MessageContent::Array(blocks)),
                 ..Default::default()
-            });
+            }),
+            None => {
+                if !text.trim().is_empty() {
+                    messages.push(OpenAIMessage {
+                        role: "system".to_string(),
+                        content: Some(MessageContent::String(text)),
+                        ..Default::default()
+                    });
+                }
+            }
         }
+    }
+
+    if let Some(cfg) = &req.thinking
+        && cfg.type_ == "enabled"
+    {
+        thinking_seen = true;
+        // `type: disabled` (or an unknown variant) simply leaves the flag off.
     }
 
     for msg in &req.messages {
@@ -1179,6 +1296,12 @@ pub fn convert_anthropic_messages_to_chat(
                             if let Some(t) = block.get("text").and_then(|t| t.as_str()) {
                                 text_parts.push(t.to_string());
                             }
+                        }
+                        "thinking" => {
+                            // The budget itself has no OpenAI equivalent (the
+                            // internal format carries only an effort tier);
+                            // remember that the client asked for thinking.
+                            thinking_seen = true;
                         }
                         "tool_use" => {
                             let id = block
@@ -1332,17 +1455,34 @@ pub fn convert_anthropic_messages_to_chat(
                 "none" => Some(OpenAIToolChoice::String("none".to_string())),
                 _ => None,
             }
+        } else if let Some(name) = tc.get("name").and_then(|n| n.as_str()) {
+            Some(OpenAIToolChoice::Object {
+                type_: "function".to_string(),
+                function: OpenAIToolChoiceFunction {
+                    name: name.to_string(),
+                },
+            })
         } else {
-            tc.get("name")
-                .and_then(|n| n.as_str())
-                .map(|name| OpenAIToolChoice::Object {
-                    type_: "function".to_string(),
-                    function: OpenAIToolChoiceFunction {
-                        name: name.to_string(),
-                    },
-                })
+            // Object form `{"type": "any" | "auto" | "none"}`: the type field
+            // carries the whole meaning; `tool` was handled by the name branch
+            // above.
+            match tc.get("type").and_then(|t| t.as_str()) {
+                Some("any") => Some(OpenAIToolChoice::String("required".to_string())),
+                Some("auto") => Some(OpenAIToolChoice::String("auto".to_string())),
+                Some("none") => Some(OpenAIToolChoice::String("none".to_string())),
+                _ => None,
+            }
         }
     });
+
+    let reasoning_effort = if thinking_seen {
+        // Anthropic's smallest documented budget sits above what every current
+        // reasoning upstream treats as "low"; ask for medium so the reasoning
+        // upstream actually thinks instead of no-oping the hint.
+        Some("medium".to_string())
+    } else {
+        None
+    };
 
     Ok(OpenAIChatRequest {
         model: req.model.clone(),
@@ -1354,6 +1494,9 @@ pub fn convert_anthropic_messages_to_chat(
         stop: req.stop_sequences.clone(),
         tools,
         tool_choice,
+        top_k: req.top_k,
+        reasoning_effort,
+        metadata: req.metadata.clone(),
         ..Default::default()
     })
 }
