@@ -65,6 +65,23 @@ jobs:
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
+      # One step per test target: a failure names the exact binary in the job
+      # summary, and the always-run upload puts the full output (assertion
+      # messages included) behind the public artifacts API where a log-less
+      # environment can still read it.
+      - name: Run tests (lib)
+        run: cargo test --release --target ${{ matrix.target }} --lib -- --nocapture 2>&1 | tee test-lib.log
+        shell: bash
+      - name: Run tests (integration)
+        run: cargo test --release --target ${{ matrix.target }} --tests -- --nocapture 2>&1 | tee test-integration.log
+        shell: bash
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ matrix.artifact_name }}
+          path: test-*.log
+          if-no-files-found: ignore
       - name: Run tests
         run: cargo test --release --target ${{ matrix.target }}
 
@@ -127,6 +144,19 @@ jobs:
       - name: Build
         run: cargo build --release
 
+      # See build.yml: per-target steps keep the failing binary named in the
+      # summary; the always-run upload exposes full output via artifacts.
+      - name: Run tests (lib)
+        run: cargo test --release --lib -- --nocapture 2>&1 | tee test-lib.log
+      - name: Run tests (integration)
+        run: cargo test --release --tests -- --nocapture 2>&1 | tee test-integration.log
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-arch
+          path: test-*.log
+          if-no-files-found: ignore
       - name: Run tests
         run: cargo test --release
 
