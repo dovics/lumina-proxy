@@ -62,10 +62,23 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      # Ephemeral-port headroom for the parallel e2e suite: it binds hundreds
+      # of short-lived loopback sockets, and macOS's default 16k ephemeral
+      # range with a 30s TIME_WAIT exhausts under the full parallel run —
+      # requests then fail with 502 "error sending request" against random
+      # tests. Linux CI already covers most of the range; this also normalizes
+      # variance between runner images.
+      - name: Widen the ephemeral port range (Unix)
+        if: runner.os == 'Linux' || runner.os == 'macOS'
+        run: |
+          sudo sysctl -w net.ipv4.ip_local_port_range="1024 65535"
+          sudo sysctl -w net.inet.ip.portrange.first=1024 || true
+          sudo sysctl -w net.inet.ip.portrange.last=65535 || true
+
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
-
-      # The parallel run is the fast gate; a failure re-runs serially with
       # output, surfaced as ::error annotations — annotations are public on
       # this repo while logs are admin-only. (A per-test isolation step was
       # tried and removed: one cargo invocation per test took 1h44m on
