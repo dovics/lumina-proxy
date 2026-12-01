@@ -509,9 +509,11 @@ routes:
 async fn models_probes_run_concurrently() {
     // The mock delays every reply, so a serial implementation costs N * delay
     // and a concurrent one costs ~1 * delay. Counting requests cannot tell the
-    // two apart; only elapsed time can.
+    // two apart; only elapsed time can. The delay is long enough that the
+    // concurrent path and the serial floor are far apart on a slow runner —
+    // a shorter delay here produced spurious failures on macos-x86_64.
     let upstream = MockUpstream::with_delay(
-        Duration::from_millis(150),
+        Duration::from_millis(400),
         Reply::Json(openai_reply("ok", 1, 1)),
     )
     .await;
@@ -547,12 +549,12 @@ async fn models_probes_run_concurrently() {
     // Six distinct models, six upstream probes, all still happening.
     assert_eq!(upstream.recorded().len(), 6);
 
-    // Serial needs >= 6 * 150ms = 900ms; concurrent ~150ms. The headroom must
-    // cover slow runners (spurious macos-x86_64 failures here) while still
-    // catching a serial implementation with certainty.
+    // Serial needs >= 6 * 400ms = 2.4s; concurrent ~400ms. The 1.5s ceiling
+    // keeps 3.75x headroom for runner noise while still catching a serial
+    // implementation with certainty.
     assert!(
-        elapsed < Duration::from_millis(750),
-        "probes must run concurrently: six 150ms probes took {elapsed:?} (serial would be ~900ms)"
+        elapsed < Duration::from_millis(1500),
+        "probes must run concurrently: six 400ms probes took {elapsed:?} (serial would be ~2.4s)"
     );
 }
 
