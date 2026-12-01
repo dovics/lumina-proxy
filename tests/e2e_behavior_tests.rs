@@ -46,7 +46,9 @@ async fn served_request_is_recorded_in_stats_file() {
   enabled: true
   stats_file: "{}"
   aggregation_interval_secs: 1"#,
-        stats_path.display()
+        // Backslashes are YAML escapes inside double-quoted scalars; on
+        // Windows the temp path is all backslashes, so it must be escaped.
+        yaml_path(&stats_path)
     );
 
     let yaml = format!(
@@ -96,9 +98,11 @@ logging:
         .unwrap();
     assert_eq!(resp.status(), 200);
 
-    // Wait for the 1s aggregation tick to flush.
+    // Wait for the 1s aggregation tick to flush. Slow/loaded runners can lag
+    // several seconds behind the timer, so poll far longer than the tick —
+    // the loop only ends early once the row shows up.
     let mut content = None;
-    for _ in 0..40 {
+    for _ in 0..150 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if let Ok(c) = std::fs::read_to_string(&stats_path)
             && !c.trim().is_empty()
@@ -396,7 +400,7 @@ async fn hammer_and_read_stats(count: usize, stats_yaml: &str) -> (Vec<Value>, S
     enabled: true"#,
         url = upstream.url
     );
-    let statistics = stats_yaml.replace("STATS_PATH", &stats_path.display().to_string());
+    let statistics = stats_yaml.replace("STATS_PATH", &yaml_path(&stats_path));
 
     let yaml = format!(
         r#"
@@ -479,7 +483,9 @@ logging:
     // reading then would undercount.
     let writer_handle = writer.load().as_ref().as_ref().unwrap().clone();
     let mut drained = false;
-    for _ in 0..60 {
+    // 30s of patience: on a loaded runner the flush tick can lag well past
+    // the 1s interval, and failing here reports a flake instead of a defect.
+    for _ in 0..300 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if writer_handle.buffer_stats().await.keys == 0 {
             drained = true;

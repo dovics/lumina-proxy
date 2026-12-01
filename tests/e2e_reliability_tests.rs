@@ -547,10 +547,11 @@ async fn models_probes_run_concurrently() {
     // Six distinct models, six upstream probes, all still happening.
     assert_eq!(upstream.recorded().len(), 6);
 
-    // Serial would need >= 6 * 150ms = 900ms. Concurrent needs ~150ms. Allow
-    // room for CI noise, but stay well under the serial floor.
+    // Serial needs >= 6 * 150ms = 900ms; concurrent ~150ms. The headroom must
+    // cover slow runners (spurious macos-x86_64 failures here) while still
+    // catching a serial implementation with certainty.
     assert!(
-        elapsed < Duration::from_millis(600),
+        elapsed < Duration::from_millis(750),
         "probes must run concurrently: six 150ms probes took {elapsed:?} (serial would be ~900ms)"
     );
 }

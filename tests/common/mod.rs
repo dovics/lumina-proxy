@@ -413,6 +413,17 @@ pub fn ollama_reply(content: &str, prompt_eval: u32, eval: u32) -> Value {
 // Lumina under test
 // =============================================================================
 
+/// Escape a path for a double-quoted YAML scalar. On Windows the temp dir is
+/// `C:\Users\...\Temp\...`; a raw backslash inside `"..."` starts a YAML
+/// escape sequence, so `\Users` fails with "did not find expected hexadecimal
+/// number" (\U) and any config embedding such a path cannot be parsed — which
+/// is exactly what made the statistics e2e tests kill the whole windows test
+/// run while passing everywhere else. Doubling backslashes makes the scalar
+/// round-trip into the same path on every OS.
+pub fn yaml_path(p: &std::path::Path) -> String {
+    p.to_string_lossy().replace('\\', "\\\\")
+}
+
 /// A running Lumina instance with its real router.
 pub struct TestServer {
     pub addr: SocketAddr,

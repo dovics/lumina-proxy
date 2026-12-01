@@ -42,11 +42,15 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # Build only needs the tray's runtime link targets. The -dev metapackage
+      # carries the headers and pkg-config probes; keeping the set small keeps
+      # the apt download short and fragile mirrors out of the loop.
       - name: Install dependencies (Linux)
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libayatana-appindicator3-dev libgtk-3-dev libgdk-pixbuf2.0-dev libpango1.0-dev libatk1.0-dev libxdo-dev
+          sudo apt-get install -y --no-install-recommends \
+            libayatana-appindicator3-dev libgtk-3-dev libxdo-dev pkg-config
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -98,6 +102,10 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          # See build.yml build-arch: fresh containers get the minimal profile,
+          # which ships no clippy component, so `cargo clippy` fails instantly.
+          components: clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v4
