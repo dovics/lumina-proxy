@@ -101,7 +101,16 @@ jobs:
           path: test-*.log
           if-no-files-found: ignore
       - name: Run tests
-        run: cargo test --release --target ${{ matrix.target }}
+        # The full parallel run stays the release-shaped gate. On failure,
+        # re-run once serially with output, so the failure text lands in the
+        # public annotations via ::error.
+        shell: bash
+        run: |
+          cargo test --release --target ${{ matrix.target }} || {
+            echo "::error title=parallel cargo test failed::re-running serially for the annotation"
+            cargo test --release --target ${{ matrix.target }} -- --test-threads=1 2>&1 | tail -60
+            exit 1
+          }
 
       - name: Run clippy
         run: cargo clippy --release --target ${{ matrix.target }} -- -D warnings
@@ -191,7 +200,13 @@ jobs:
           path: test-*.log
           if-no-files-found: ignore
       - name: Run tests
-        run: cargo test --release
+        shell: bash
+        run: |
+          cargo test --release || {
+            echo "::error title=parallel cargo test failed::re-running serially for the annotation"
+            cargo test --release -- --test-threads=1 2>&1 | tail -60
+            exit 1
+          }
 
       - name: Run clippy
         run: cargo clippy --release -- -D warnings
