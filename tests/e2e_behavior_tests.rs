@@ -22,14 +22,7 @@ fn user_msg(model: &str) -> Value {
 async fn served_request_is_recorded_in_stats_file() {
     let upstream = MockUpstream::with_reply(Reply::Json(openai_reply("hi", 11, 4))).await;
 
-    let stats_path = std::env::temp_dir().join(format!(
-        "lumina-e2e-stats-{}-{}.jsonl",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let stats_path = std::env::temp_dir().join(format!("lumina-e2e-stats-{}.jsonl", common::unique_suffix()));
     let _ = std::fs::remove_file(&stats_path);
 
     let routes = format!(
@@ -66,14 +59,7 @@ logging:
 "#
     );
 
-    let path = std::env::temp_dir().join(format!(
-        "lumina-e2e-statscfg-{}-{}.yaml",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = std::env::temp_dir().join(format!("lumina-e2e-statscfg-{}.yaml", common::unique_suffix()));
     std::fs::write(&path, &yaml).unwrap();
 
     let config = lumina::config::Config::load_and_validate(path.to_str().unwrap())
@@ -241,14 +227,7 @@ routes:
         )
     };
 
-    let path = std::env::temp_dir().join(format!(
-        "lumina-e2e-reload-{}-{}.yaml",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = std::env::temp_dir().join(format!("lumina-e2e-reload-{}.yaml", common::unique_suffix()));
     std::fs::write(&path, template(&first.url)).unwrap();
 
     let config = lumina::config::Config::load_and_validate(path.to_str().unwrap()).unwrap();
@@ -323,14 +302,7 @@ routes:
         url = upstream.url
     );
 
-    let path = std::env::temp_dir().join(format!(
-        "lumina-e2e-badreload-{}-{}.yaml",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = std::env::temp_dir().join(format!("lumina-e2e-badreload-{}.yaml", common::unique_suffix()));
     std::fs::write(&path, &good).unwrap();
 
     let config = lumina::config::Config::load_and_validate(path.to_str().unwrap()).unwrap();
@@ -384,14 +356,7 @@ routes:
 async fn hammer_and_read_stats(count: usize, stats_yaml: &str) -> (Vec<Value>, String) {
     let upstream = MockUpstream::with_reply(Reply::Json(openai_reply("hi", 7, 3))).await;
 
-    let stats_path = std::env::temp_dir().join(format!(
-        "lumina-load-stats-{}-{}.jsonl",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let stats_path = std::env::temp_dir().join(format!("lumina-load-stats-{}.jsonl", common::unique_suffix()));
     let _ = std::fs::remove_file(&stats_path);
 
     let routes = format!(
@@ -419,14 +384,7 @@ logging:
 {statistics}
 "#
     );
-    let path = std::env::temp_dir().join(format!(
-        "lumina-load-cfg-{}-{}.yaml",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = std::env::temp_dir().join(format!("lumina-load-cfg-{}.yaml", common::unique_suffix()));
     std::fs::write(&path, &yaml).unwrap();
 
     let config = lumina::config::Config::load_and_validate(path.to_str().unwrap())

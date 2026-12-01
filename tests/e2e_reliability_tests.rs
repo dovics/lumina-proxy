@@ -446,14 +446,7 @@ routes:
         )
     };
 
-    let path = std::env::temp_dir().join(format!(
-        "lumina-models-reload-{}-{}.yaml",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = std::env::temp_dir().join(format!("lumina-models-reload-{}.yaml", common::unique_suffix()));
     std::fs::write(&path, yaml_for(&first.url, "alpha")).unwrap();
 
     let config = lumina::config::Config::load_and_validate(path.to_str().unwrap()).unwrap();
@@ -626,14 +619,7 @@ routes:
     weight: 0
     enabled: true
 "#;
-    let path = std::env::temp_dir().join(format!(
-        "lumina-invalid-{}-{}.yaml",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = std::env::temp_dir().join(format!("lumina-invalid-{}.yaml", common::unique_suffix()));
     std::fs::write(&path, yaml).unwrap();
 
     let result = lumina::config::Config::load_and_validate(path.to_str().unwrap());

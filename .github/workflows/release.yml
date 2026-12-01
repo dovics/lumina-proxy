@@ -61,12 +61,13 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
 
-      # See build.yml: the parallel e2e suite exhausts macOS's default 16k
-      # ephemeral range under TIME_WAIT accumulation.
+      # See build.yml: the parallel e2e suite can exhaust macOS's default 16k
+      # ephemeral range under TIME_WAIT accumulation. Every line tolerates a
+      # missing sysctl oid.
       - name: Widen the ephemeral port range (Unix)
         if: runner.os == 'Linux' || runner.os == 'macOS'
         run: |
-          sudo sysctl -w net.ipv4.ip_local_port_range="1024 65535"
+          sudo sysctl -w net.ipv4.ip_local_port_range="1024 65535" || true
           sudo sysctl -w net.inet.ip.portrange.first=1024 || true
           sudo sysctl -w net.inet.ip.portrange.last=65535 || true
 

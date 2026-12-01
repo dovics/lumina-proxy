@@ -505,6 +505,26 @@ pub fn yaml_path(p: &std::path::Path) -> String {
     p.to_string_lossy().replace('\\', "\\\\")
 }
 
+/// A per-process unique suffix for temp file names. `pid + nanoseconds` is
+/// NOT unique: two parallel test threads that format their name within the
+/// same clock tick get the same name, and one then validates the other's
+/// half-written file (`Config::load_and_validate` panics with a YAML parse
+/// error far away from the real bug). An atomic counter disambiguates within
+/// the process.
+pub fn unique_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    )
+}
+
 /// A running Lumina instance with its real router.
 pub struct TestServer {
     pub addr: SocketAddr,
@@ -540,14 +560,8 @@ statistics:
 "#
         );
 
-        let path = std::env::temp_dir().join(format!(
-            "lumina-e2e-{}-{}.yaml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let path = std::env::temp_dir()
+            .join(format!("lumina-e2e-{}.yaml", unique_suffix()));
         std::fs::write(&path, &yaml).unwrap();
 
         let config = lumina::config::Config::load_and_validate(path.to_str().unwrap())
@@ -592,14 +606,8 @@ statistics:
     /// Write `yaml` to a temp file, assemble the real state and router, and
     /// serve them on an ephemeral port. Shared by every constructor below.
     async fn spawn_from_yaml(prefix: &str, yaml: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{}.yaml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let path = std::env::temp_dir()
+            .join(format!("{prefix}-{}.yaml", unique_suffix()));
         std::fs::write(&path, yaml).unwrap();
 
         let config = lumina::config::Config::load_and_validate(path.to_str().unwrap())
@@ -656,14 +664,8 @@ statistics:
 "#
         );
 
-        let path = std::env::temp_dir().join(format!(
-            "lumina-auth-{}-{}.yaml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let path = std::env::temp_dir()
+            .join(format!("lumina-auth-{}.yaml", unique_suffix()));
         std::fs::write(&path, &yaml).unwrap();
 
         let config = lumina::config::Config::load_and_validate(path.to_str().unwrap())

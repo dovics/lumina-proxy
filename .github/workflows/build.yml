@@ -64,14 +64,14 @@ jobs:
 
       # Ephemeral-port headroom for the parallel e2e suite: it binds hundreds
       # of short-lived loopback sockets, and macOS's default 16k ephemeral
-      # range with a 30s TIME_WAIT exhausts under the full parallel run —
+      # range with a 30s TIME_WAIT can exhaust under the full parallel run —
       # requests then fail with 502 "error sending request" against random
-      # tests. Linux CI already covers most of the range; this also normalizes
-      # variance between runner images.
+      # tests. Every line tolerates a missing sysctl oid so the step can not
+      # fail on a platform that lacks one of the knobs.
       - name: Widen the ephemeral port range (Unix)
         if: runner.os == 'Linux' || runner.os == 'macOS'
         run: |
-          sudo sysctl -w net.ipv4.ip_local_port_range="1024 65535"
+          sudo sysctl -w net.ipv4.ip_local_port_range="1024 65535" || true
           sudo sysctl -w net.inet.ip.portrange.first=1024 || true
           sudo sysctl -w net.inet.ip.portrange.last=65535 || true
 
@@ -92,7 +92,7 @@ jobs:
           cargo test --release --target ${{ matrix.target }} 2>&1 | tee parallel-test.log || {
             rc=$?
             echo "::error title=parallel cargo test failed (rc=$rc)::failing lines below"
-            grep -E "FAILED|panicked at|failures:|assertion|left:|right:|test result: FAILED|error: process didn't exit" parallel-test.log parallel-test.log serial-rerun.log 2>/dev/null | head -60 \
+            grep -E "FAILED|panicked at|failures:|assertion|left:|right:|test result: FAILED|error: process didn't exit|error sending request" parallel-test.log 2>/dev/null | head -40 \
               | while IFS= read -r line; do echo "::error title=parallel failure::$line"; done
             cp serial-rerun.log parallel-failure.log 2>/dev/null || true
             tail -200 parallel-test.log > parallel-failure-tail.log
