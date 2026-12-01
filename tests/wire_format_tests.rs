@@ -123,7 +123,7 @@ fn gemini_request_serializes_to_camel_case() {
         ..Default::default()
     };
 
-    let wire = serde_json::to_value(convert_openai_to_gemini(&req)).unwrap();
+    let wire = serde_json::to_value(convert_openai_to_gemini(&req).unwrap()).unwrap();
 
     // camelCase keys the real API requires
     assert_eq!(wire["generationConfig"]["maxOutputTokens"], 256);
@@ -190,7 +190,7 @@ fn anthropic_request_serializes_wire_shape() {
         ..Default::default()
     };
 
-    let wire = serde_json::to_value(convert_openai_to_anthropic(&req)).unwrap();
+    let wire = serde_json::to_value(convert_openai_to_anthropic(&req).unwrap()).unwrap();
     assert_eq!(wire["system"], "be terse");
     assert_eq!(wire["max_tokens"], 128);
     assert_eq!(wire["stop_sequences"][0], "STOP");

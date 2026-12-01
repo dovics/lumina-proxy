@@ -4,6 +4,29 @@ All notable changes to Lumina-Proxy are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Vision: images are forwarded instead of silently dropped.**
+  `MessageContent` keeps the structured content parts of an array-form message
+  instead of flattening them to their text, and each provider gets the image in
+  its own wire shape: openai-compatible receives the `image_url` parts
+  verbatim; Anthropic upstreams get an `image` block with a base64 source
+  (data URLs) — a plain http(s) image URL has no Anthropic representation and
+  is rejected instead of dropped; Gemini gets `inlineData` for base64 and
+  `fileData` for http(s) URLs; Ollama gets the base64 payload in the message's
+  `images` array and rejects URL-only images. The Anthropic Messages API
+  inbound path (`POST /v1/messages`) now parses `"image"` blocks too — they
+  were ignored entirely before — and the Responses API translates
+  `input_image` parts into `image_url` parts instead of flattening them away.
+  When an upstream cannot express an image, the proxy answers **422
+  Unprocessable Entity** naming the content and the limit (failover still
+  applies: an image-only request succeeds on the model's vision-capable
+  upstream) — an answer that quietly ignores the picture is worse than an
+  error. Images nested in Anthropic `tool_result` blocks have no OpenAI
+  representation and are rejected the same way.
+
 ## [0.3.1] - 2026-12-01
 
 ### Added

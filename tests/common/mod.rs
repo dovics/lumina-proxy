@@ -325,6 +325,63 @@ pub fn anthropic_reply(content: &str, input_tokens: u32, output_tokens: u32) -> 
     })
 }
 
+/// An Anthropic Messages SSE stream. Used by tests that exercise the Anthropic
+/// upstream streaming wire format.
+pub fn anthropic_sse(content_parts: &[&str], input_tokens: u32, output_tokens: u32) -> Reply {
+    // Lumina's Anthropic-upstream stream parser reads each `data:` frame as an
+    // `AnthropicStreamChunk`, which requires `id` and `model` on every frame.
+    // Real Anthropic SSE only puts those on `message_start`, but each frame
+    // carries them harmlessly, so the fixture includes them everywhere.
+    let mut frames: Vec<(Option<String>, Value)> = vec![(
+        Some("message_start".to_string()),
+        json!({
+            "id": "msg_mock",
+            "model": "upstream-model",
+            "type": "message_start",
+            "message": {
+                "id": "msg_mock",
+                "type": "message",
+                "role": "assistant",
+                "model": "upstream-model",
+                "content": [],
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": { "input_tokens": input_tokens, "output_tokens": 1 }
+            }
+        }),
+    )];
+
+    for part in content_parts {
+        frames.push((
+            None,
+            json!({
+                "id": "msg_mock",
+                "model": "upstream-model",
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "text_delta", "text": part }
+            }),
+        ));
+    }
+
+    frames.push((
+        None,
+        json!({
+            "id": "msg_mock",
+            "model": "upstream-model",
+            "type": "message_delta",
+            "delta": { "stop_reason": "end_turn", "stop_sequence": null },
+            "usage": { "input_tokens": input_tokens, "output_tokens": output_tokens }
+        }),
+    ));
+    frames.push((
+        Some("message_stop".to_string()),
+        json!({ "id": "msg_mock", "model": "upstream-model", "type": "message_stop" }),
+    ));
+
+    Reply::Sse(frames)
+}
+
 /// A Gemini `generateContent` response body in camelCase.
 pub fn gemini_reply(content: &str, prompt_tokens: u32, candidates_tokens: u32) -> Value {
     json!({

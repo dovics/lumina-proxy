@@ -81,19 +81,31 @@ async fn attempt_streaming(
     let prompt_tokens = count_prompt_tokens(&streaming_req);
 
     let body = match route.provider_type {
-        ProviderType::Ollama => serde_json::to_vec(&convert_openai_to_ollama(&streaming_req))
-            .map_err(|e| {
-                AttemptFailure::Malformed(format!("Failed to serialize Ollama request: {}", e))
+        ProviderType::Ollama => convert_openai_to_ollama(&streaming_req)
+            .map_err(AttemptFailure::unsupported)
+            .and_then(|outgoing| {
+                serde_json::to_vec(&outgoing).map_err(|e| {
+                    AttemptFailure::Malformed(format!("Failed to serialize Ollama request: {}", e))
+                })
             }),
 
-        ProviderType::Anthropic => serde_json::to_vec(&convert_openai_to_anthropic(&streaming_req))
-            .map_err(|e| {
-                AttemptFailure::Malformed(format!("Failed to serialize Anthropic request: {}", e))
+        ProviderType::Anthropic => convert_openai_to_anthropic(&streaming_req)
+            .map_err(AttemptFailure::unsupported)
+            .and_then(|outgoing| {
+                serde_json::to_vec(&outgoing).map_err(|e| {
+                    AttemptFailure::Malformed(format!(
+                        "Failed to serialize Anthropic request: {}",
+                        e
+                    ))
+                })
             }),
 
-        ProviderType::Gemini => serde_json::to_vec(&convert_openai_to_gemini(&streaming_req))
-            .map_err(|e| {
-                AttemptFailure::Malformed(format!("Failed to serialize Gemini request: {}", e))
+        ProviderType::Gemini => convert_openai_to_gemini(&streaming_req)
+            .map_err(AttemptFailure::unsupported)
+            .and_then(|outgoing| {
+                serde_json::to_vec(&outgoing).map_err(|e| {
+                    AttemptFailure::Malformed(format!("Failed to serialize Gemini request: {}", e))
+                })
             }),
 
         ProviderType::OpenAi | ProviderType::OpenAiCompatible => serde_json::to_vec(&streaming_req)

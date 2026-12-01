@@ -8,6 +8,7 @@
 //! Requests are translated to the internal OpenAI format, routed through the
 //! existing pipeline, and responses translated back to Anthropic format.
 
+use super::failover::AttemptFailure;
 use super::non_streaming::handle_non_streaming;
 use super::state::ProxyState;
 use super::streaming::handle_streaming;
@@ -50,7 +51,7 @@ fn anthropic_error(status: StatusCode, error_type: &str, message: impl Into<Stri
 
 fn map_status_to_error_type(status: StatusCode) -> &'static str {
     match status {
-        StatusCode::BAD_REQUEST => "invalid_request_error",
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => "invalid_request_error",
         StatusCode::UNAUTHORIZED => "authentication_error",
         StatusCode::FORBIDDEN => "permission_error",
         StatusCode::NOT_FOUND => "not_found_error",
@@ -127,7 +128,30 @@ pub async fn messages_handler(State(state): State<Arc<ProxyState>>, bytes: Bytes
         "Routed Anthropic Messages request to weighted upstream"
     );
 
-    let mut chat_req = convert_anthropic_messages_to_chat(&req);
+    let mut chat_req = match convert_anthropic_messages_to_chat(&req) {
+        Ok(r) => r,
+        Err(e) => {
+            return match e {
+                ProxyError::UnsupportedContent(msg) => {
+                    tracing::warn!(
+                        model = %model,
+                        error = %msg,
+                        "Anthropic Messages request carries content this proxy cannot forward"
+                    );
+                    anthropic_error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_request_error",
+                        msg,
+                    )
+                }
+                other => anthropic_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    other.to_string(),
+                ),
+            };
+        }
+    };
     let is_streaming = req.stream.unwrap_or(false);
     chat_req.stream = Some(is_streaming);
 
@@ -168,6 +192,9 @@ pub async fn messages_handler(State(state): State<Arc<ProxyState>>, bytes: Bytes
                     error = %failure.message(),
                     "handle_streaming failed for Anthropic Messages API"
                 );
+                if let AttemptFailure::Rejected(msg) = &failure {
+                    return anthropic_error(status, "invalid_request_error", msg.clone());
+                }
                 anthropic_error(status, map_status_to_error_type(status), failure.message())
             }
         }
@@ -185,6 +212,9 @@ pub async fn messages_handler(State(state): State<Arc<ProxyState>>, bytes: Bytes
                     error = %failure.message(),
                     "handle_non_streaming failed for Anthropic Messages API"
                 );
+                if let AttemptFailure::Rejected(msg) = &failure {
+                    return anthropic_error(status, "invalid_request_error", msg.clone());
+                }
                 anthropic_error(status, map_status_to_error_type(status), failure.message())
             }
         }
@@ -208,7 +238,16 @@ pub async fn count_tokens_handler(bytes: Bytes) -> Response {
         }
     };
 
-    let chat_req = convert_anthropic_messages_to_chat(&req);
+    let chat_req = match convert_anthropic_messages_to_chat(&req) {
+        Ok(r) => r,
+        Err(e) => {
+            return anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                e.to_string(),
+            );
+        }
+    };
     let input_tokens = count_prompt_tokens(&chat_req);
 
     (

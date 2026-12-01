@@ -78,7 +78,7 @@ fn ollama_puts_every_sampling_field_in_options() {
          \"presence_penalty\":0.1,\"frequency_penalty\":0.2,\"max_tokens\":77}}",
         msg("m")
     ));
-    let out = convert_openai_to_ollama(&parsed);
+    let out = convert_openai_to_ollama(&parsed).unwrap();
     let options = out.options.as_ref().expect("options present");
 
     assert_eq!(options.temperature, Some(0.3));
@@ -107,7 +107,7 @@ fn ollama_puts_every_sampling_field_in_options() {
 #[test]
 fn ollama_omits_options_when_nothing_is_set() {
     let parsed = req(&format!("{}}}", msg("m")));
-    let out = convert_openai_to_ollama(&parsed);
+    let out = convert_openai_to_ollama(&parsed).unwrap();
     let wire = serde_json::to_value(&out).expect("serialises");
     assert!(
         wire.get("options").is_none(),
@@ -125,7 +125,7 @@ fn anthropic_maps_top_k_and_tool_choice_object() {
         "{},\"top_k\":15,\"tool_choice\":{{\"type\":\"function\",\"function\":{{\"name\":\"lookup\"}}}}}}",
         msg("m")
     ));
-    let out = convert_openai_to_anthropic(&parsed);
+    let out = convert_openai_to_anthropic(&parsed).unwrap();
 
     assert_eq!(out.top_k, Some(15));
     match out.tool_choice {
@@ -138,7 +138,7 @@ fn anthropic_maps_top_k_and_tool_choice_object() {
 fn anthropic_translates_required_tool_choice_to_any() {
     // OpenAI spells "must call a tool" as `required`; Anthropic spells it `any`.
     let parsed = req(&format!("{},\"tool_choice\":\"required\"}}", msg("m")));
-    let out = convert_openai_to_anthropic(&parsed);
+    let out = convert_openai_to_anthropic(&parsed).unwrap();
     assert_eq!(
         out.tool_choice,
         Some(lumina::types::AnthropicToolChoice::Any)
@@ -148,7 +148,7 @@ fn anthropic_translates_required_tool_choice_to_any() {
 #[test]
 fn anthropic_turns_reasoning_effort_into_a_thinking_budget() {
     let parsed = req(&format!("{},\"reasoning_effort\":\"high\"}}", msg("m")));
-    let out = convert_openai_to_anthropic(&parsed);
+    let out = convert_openai_to_anthropic(&parsed).unwrap();
     let thinking = out.thinking.expect("thinking enabled");
     assert_eq!(thinking.type_, "enabled");
     assert!(thinking.budget_tokens >= 1024, "budget must be usable");
@@ -157,7 +157,7 @@ fn anthropic_turns_reasoning_effort_into_a_thinking_budget() {
 #[test]
 fn anthropic_without_reasoning_effort_sends_no_thinking() {
     let parsed = req(&format!("{}}}", msg("m")));
-    let out = convert_openai_to_anthropic(&parsed);
+    let out = convert_openai_to_anthropic(&parsed).unwrap();
     assert!(out.thinking.is_none());
 }
 
@@ -168,7 +168,7 @@ fn anthropic_without_reasoning_effort_sends_no_thinking() {
 #[test]
 fn gemini_maps_top_k_n_and_seed() {
     let parsed = req(&format!("{},\"top_k\":30,\"n\":2,\"seed\":123}}", msg("m")));
-    let out = convert_openai_to_gemini(&parsed);
+    let out = convert_openai_to_gemini(&parsed).unwrap();
     let config = out.generation_config.expect("generation config present");
     assert_eq!(config.top_k, Some(30));
     assert_eq!(config.candidate_count, Some(2));
@@ -180,7 +180,7 @@ fn gemini_builds_a_generation_config_for_a_lone_new_field() {
     // The block used to be created only when temperature/top_p/stop/max_tokens
     // were present, so a `top_k`-only request lost the whole config.
     let parsed = req(&format!("{},\"top_k\":12}}", msg("m")));
-    let out = convert_openai_to_gemini(&parsed);
+    let out = convert_openai_to_gemini(&parsed).unwrap();
     let config = out.generation_config.expect("generation config present");
     assert_eq!(config.top_k, Some(12));
 }

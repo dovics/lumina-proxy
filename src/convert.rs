@@ -4,22 +4,161 @@ use crate::types::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // =============================================================================
+// Vision / multi-modal content helpers
+// =============================================================================
+
+/// An image as the OpenAI-facing request described it, normalized across the
+/// two shapes clients actually send.
+#[derive(Debug, Clone, PartialEq)]
+enum VisionImage {
+    /// A URL the upstream should fetch (often a `data:` URI carrying base64).
+    Url(String),
+    /// Base64 media plus its MIME type (Anthropic's native shape).
+    Base64 { media_type: String, data: String },
+}
+
+/// Pull the image out of one inbound OpenAI `image_url` part.
+fn openai_image_from_part(part: &serde_json::Value) -> Result<VisionImage, ProxyError> {
+    let url = part
+        .pointer("/image_url/url")
+        .and_then(|u| u.as_str())
+        .ok_or_else(|| {
+            ProxyError::UnsupportedContent(format!(
+                "image_url part is missing image_url.url: {}",
+                part
+            ))
+        })?;
+    if let Some(data) = url.strip_prefix("data:") {
+        // OpenAI's data-URL form: `data:image/png;base64,<payload>`.
+        let Some((meta, encoded)) = data.split_once(",") else {
+            return Err(ProxyError::UnsupportedContent(format!(
+                "image_url data URL has no base64 payload: {:.80}",
+                url
+            )));
+        };
+        let media_type = meta
+            .split(';')
+            .next()
+            .filter(|m| !m.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        Ok(VisionImage::Base64 {
+            media_type,
+            data: encoded.to_string(),
+        })
+    } else {
+        Ok(VisionImage::Url(url.to_string()))
+    }
+}
+
+/// Pull the image out of one Anthropic `image` block (inbound Messages API).
+fn anthropic_image_from_block(block: &serde_json::Value) -> Result<VisionImage, ProxyError> {
+    let source_type = block
+        .pointer("/source/type")
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
+    match source_type {
+        "base64" => {
+            let media_type = block
+                .pointer("/source/media_type")
+                .and_then(|t| t.as_str())
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let data = block
+                .pointer("/source/data")
+                .and_then(|t| t.as_str())
+                .ok_or_else(|| {
+                    ProxyError::UnsupportedContent(
+                        "anthropic image block with base64 source has no data".to_string(),
+                    )
+                })?;
+            Ok(VisionImage::Base64 {
+                media_type,
+                data: data.to_string(),
+            })
+        }
+        "url" => {
+            let url = block
+                .pointer("/source/url")
+                .and_then(|t| t.as_str())
+                .ok_or_else(|| {
+                    ProxyError::UnsupportedContent(
+                        "anthropic image block with url source has no url".to_string(),
+                    )
+                })?;
+            Ok(VisionImage::Url(url.to_string()))
+        }
+        other => Err(ProxyError::UnsupportedContent(format!(
+            "anthropic image block has unsupported source type {:?}",
+            other
+        ))),
+    }
+}
+
+/// Split an OpenAI message's content into its text and, when present, its
+/// images.
+fn message_text_and_images(
+    content: Option<&MessageContent>,
+) -> Result<(String, Vec<VisionImage>), ProxyError> {
+    let Some(content) = content else {
+        return Ok((String::new(), Vec::new()));
+    };
+    match content {
+        MessageContent::String(s) => Ok((s.clone(), Vec::new())),
+        MessageContent::Array(parts) => {
+            let mut text_parts: Vec<&str> = Vec::new();
+            let mut images: Vec<VisionImage> = Vec::new();
+            for part in parts {
+                match part.get("type").and_then(|t| t.as_str()).unwrap_or("text") {
+                    "text" => {
+                        if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
+                            text_parts.push(t);
+                        }
+                    }
+                    "image_url" => images.push(openai_image_from_part(part)?),
+                    other => {
+                        return Err(ProxyError::UnsupportedContent(format!(
+                            "content part type {:?} cannot be represented for this provider",
+                            other
+                        )));
+                    }
+                }
+            }
+            Ok((text_parts.join(" "), images))
+        }
+    }
+}
+
+// =============================================================================
 // OpenAI → Ollama Conversion
 // =============================================================================
 
-/// Convert an OpenAI-format chat request to Ollama-native format
-pub fn convert_openai_to_ollama(req: &OpenAIChatRequest) -> OllamaChatRequest {
-    let messages = req
-        .messages
-        .iter()
-        .map(|m| {
-            let content = m.content.clone().unwrap_or_default().as_string();
-            OllamaMessage {
-                role: m.role.clone(),
-                content,
-            }
-        })
-        .collect();
+/// Convert an OpenAI-format chat request to Ollama-native format.
+///
+/// Images ride along as base64 in the message's `images` array — Ollama's chat
+/// API accepts them for vision models and ignores nothing silently: a part
+/// this function cannot express returns `Err` instead of vanishing.
+pub fn convert_openai_to_ollama(req: &OpenAIChatRequest) -> Result<OllamaChatRequest, ProxyError> {
+    let mut messages = Vec::with_capacity(req.messages.len());
+    for m in &req.messages {
+        let (content, images) = message_text_and_images(m.content.as_ref())?;
+        let mut message = OllamaMessage::text(m.role.clone(), content);
+        message.images = images
+            .into_iter()
+            .map(|img| match img {
+                // Ollama reads images as base64 only. An http(s) URL would have
+                // to be fetched here — a proxy must not make outbound fetches
+                // the caller never asked for, so a plain URL is an explicit
+                // error instead.
+                VisionImage::Url(u) => Err(ProxyError::UnsupportedContent(format!(
+                    "Ollama accepts only base64 images; cannot forward image URL {:.120}",
+                    u
+                ))),
+                VisionImage::Base64 { data, .. } => Ok(data),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        messages.push(message);
+    }
 
     // Convert OpenAI tools to Ollama tools format
     let tools = req.tools.as_ref().map(|tools| {
@@ -48,7 +187,7 @@ pub fn convert_openai_to_ollama(req: &OpenAIChatRequest) -> OllamaChatRequest {
         stop: req.stop.clone(),
     };
 
-    OllamaChatRequest {
+    Ok(OllamaChatRequest {
         model: req.model.clone(),
         messages,
         options: if options.is_empty() {
@@ -58,7 +197,7 @@ pub fn convert_openai_to_ollama(req: &OpenAIChatRequest) -> OllamaChatRequest {
         },
         stream: req.stream,
         tools,
-    }
+    })
 }
 
 /// Convert an Ollama-native non-streaming response to OpenAI-format
@@ -131,19 +270,48 @@ pub fn convert_ollama_stream_chunk_to_openai(
 // OpenAI → Anthropic Conversion
 // =============================================================================
 
-/// Convert an OpenAI-format chat request to Anthropic-native format
-pub fn convert_openai_to_anthropic(req: &OpenAIChatRequest) -> AnthropicChatRequest {
+/// Convert an OpenAI-format chat request to Anthropic-native format.
+///
+/// Images become Anthropic `image` blocks: base64 images are forwarded with
+/// their media type, http(s) URLs cannot be represented in Anthropic's API
+/// (it has no URL-image form) and are an explicit error. Text and images of
+/// one message keep their relative order, which multi-modal prompts rely on.
+pub fn convert_openai_to_anthropic(
+    req: &OpenAIChatRequest,
+) -> Result<AnthropicChatRequest, ProxyError> {
     let mut system: Option<String> = None;
     let mut messages = Vec::new();
 
     // Extract system message to top-level system field as required by Anthropic API
     for msg in &req.messages {
         if msg.role == "system" && system.is_none() {
-            system = Some(msg.content.clone().unwrap_or_default().as_string());
+            let (text, images) = message_text_and_images(msg.content.as_ref())?;
+            if !images.is_empty() {
+                return Err(ProxyError::UnsupportedContent(
+                    "system message carries image content; Anthropic system prompts are text-only"
+                        .to_string(),
+                ));
+            }
+            system = Some(text);
         } else {
+            let (text, images) = message_text_and_images(msg.content.as_ref())?;
+            // Text-only messages keep the plain-string shape the API has always
+            // accepted; only images force the block-array form.
+            let content = if images.is_empty() {
+                AnthropicMessageContent::Text(text)
+            } else {
+                let mut blocks: Vec<serde_json::Value> = Vec::new();
+                if !text.is_empty() {
+                    blocks.push(serde_json::json!({ "type": "text", "text": text }));
+                }
+                for image in images {
+                    blocks.push(anthropic_image_block(&image)?);
+                }
+                AnthropicMessageContent::Blocks(blocks)
+            };
             messages.push(AnthropicMessage {
                 role: msg.role.clone(),
-                content: msg.content.clone().unwrap_or_default().as_string(),
+                content,
             });
         }
     }
@@ -201,7 +369,7 @@ pub fn convert_openai_to_anthropic(req: &OpenAIChatRequest) -> AnthropicChatRequ
         })
     });
 
-    AnthropicChatRequest {
+    Ok(AnthropicChatRequest {
         model: req.model.clone(),
         messages,
         system,
@@ -214,6 +382,28 @@ pub fn convert_openai_to_anthropic(req: &OpenAIChatRequest) -> AnthropicChatRequ
         top_k: req.top_k,
         tool_choice,
         thinking,
+    })
+}
+
+/// Render an image as an Anthropic `image` content block.
+///
+/// Anthropic's API has no way to reference an image by URL (files must be
+/// uploaded through their Files API first), so a plain http(s) URL is an
+/// explicit error rather than a silently dropped block.
+fn anthropic_image_block(image: &VisionImage) -> Result<serde_json::Value, ProxyError> {
+    match image {
+        VisionImage::Base64 { media_type, data } => Ok(serde_json::json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": data
+            }
+        })),
+        VisionImage::Url(url) => Err(ProxyError::UnsupportedContent(format!(
+            "Anthropic accepts only base64 images; cannot forward image URL {:.120}",
+            url
+        ))),
     }
 }
 
@@ -307,39 +497,66 @@ pub fn convert_anthropic_stream_chunk_to_openai(
 // OpenAI → Gemini Conversion
 // =============================================================================
 
-/// Convert an OpenAI-format chat request to Gemini-native format
-pub fn convert_openai_to_gemini(req: &OpenAIChatRequest) -> GeminiChatRequest {
-    let contents = req
-        .messages
-        .iter()
-        .map(|m| {
-            // Handle tool role messages - convert to function_response parts
-            let parts: Vec<GeminiPart> = if m.role == "tool" {
-                vec![GeminiPart {
-                    text: None,
+/// Convert an OpenAI-format chat request to Gemini-native format.
+///
+/// Images become Gemini parts: base64 images (`data:` URLs) map to
+/// `inlineData`, http(s) URLs map to `fileData`. A tool-result part has no
+/// place in a `functionResponse`, so image parts inside tool messages are an
+/// explicit error rather than a silent drop.
+pub fn convert_openai_to_gemini(req: &OpenAIChatRequest) -> Result<GeminiChatRequest, ProxyError> {
+    let mut contents = Vec::with_capacity(req.messages.len());
+    for m in &req.messages {
+        if m.role == "tool" {
+            // Tool results must be a single functionResponse part; anything
+            // else in there (images included) has no representation.
+            let (text, images) = message_text_and_images(m.content.as_ref())?;
+            if !images.is_empty() {
+                return Err(ProxyError::UnsupportedContent(
+                    "tool result carries image content; Gemini functionResponse parts are text-only"
+                        .to_string(),
+                ));
+            }
+            contents.push(GeminiContent {
+                role: "model".to_string(),
+                parts: vec![GeminiPart {
                     function_response: Some(GeminiFunctionResponse {
                         name: m.name.clone().unwrap_or_default(),
-                        response: m.content.clone().unwrap_or_default().as_string(),
+                        response: text,
                     }),
-                }]
-            } else {
-                vec![GeminiPart {
-                    text: m.content.clone().map(|c| c.as_string()),
-                    function_response: None,
-                }]
-            };
+                    ..Default::default()
+                }],
+            });
+            continue;
+        }
 
-            GeminiContent {
-                // Gemini uses "model" instead of "assistant"
-                role: if m.role == "assistant" {
-                    "model".to_string()
-                } else {
-                    m.role.clone()
-                },
-                parts,
-            }
-        })
-        .collect();
+        let (text, images) = message_text_and_images(m.content.as_ref())?;
+        let mut parts: Vec<GeminiPart> = Vec::new();
+        if !text.is_empty() {
+            parts.push(GeminiPart {
+                text: Some(text),
+                ..Default::default()
+            });
+        }
+        for image in images {
+            parts.push(gemini_image_part(&image)?);
+        }
+        if parts.is_empty() {
+            parts.push(GeminiPart {
+                text: Some(String::new()),
+                ..Default::default()
+            });
+        }
+
+        contents.push(GeminiContent {
+            // Gemini uses "model" instead of "assistant"
+            role: if m.role == "assistant" {
+                "model".to_string()
+            } else {
+                m.role.clone()
+            },
+            parts,
+        });
+    }
 
     // Build the config first and keep it only when it carries something: an
     // emptiness check per field would silently drop any field added later (a
@@ -376,10 +593,33 @@ pub fn convert_openai_to_gemini(req: &OpenAIChatRequest) -> GeminiChatRequest {
             .collect()
     });
 
-    GeminiChatRequest {
+    Ok(GeminiChatRequest {
         contents,
         generation_config,
         tools,
+    })
+}
+
+/// Render an image as a Gemini part.
+///
+/// `data:` URLs become `inlineData` (base64 + MIME); http(s) URLs become
+/// `fileData`, which the Gemini API fetches itself.
+fn gemini_image_part(image: &VisionImage) -> Result<GeminiPart, ProxyError> {
+    match image {
+        VisionImage::Base64 { media_type, data } => Ok(GeminiPart {
+            inline_data: Some(GeminiInlineData {
+                mime_type: media_type.clone(),
+                data: data.clone(),
+            }),
+            ..Default::default()
+        }),
+        VisionImage::Url(url) => Ok(GeminiPart {
+            file_data: Some(GeminiFileData {
+                file_uri: url.clone(),
+                mime_type: None,
+            }),
+            ..Default::default()
+        }),
     }
 }
 
@@ -577,16 +817,43 @@ pub fn convert_responses_to_chat(req: &ResponsesRequest) -> OpenAIChatRequest {
         None => {}
     };
 
-    // Normalize message content for all backends:
-    // 1. Convert array content to plain string - many backends don't support multi-modal array format
-    // 2. Rename "input_text" type to "text" for backends expecting Chat Completions format
+    // Normalize Responses-API content parts into Chat Completions parts:
+    // `input_text` becomes `text`, and `input_image` parts (the Responses API's
+    // image shape) become `image_url` parts. The array is kept structured —
+    // flattening it to a string used to drop images on this path.
     let messages: Vec<OpenAIMessage> = messages
         .into_iter()
         .map(|mut msg| {
-            if let Some(content) = &msg.content
-                && matches!(content, MessageContent::Array(_))
-            {
-                msg.content = Some(MessageContent::String(content.as_string()));
+            if let Some(MessageContent::Array(parts)) = &msg.content {
+                let normalized: Vec<serde_json::Value> = parts
+                    .iter()
+                    .map(|part| {
+                        match part.get("type").and_then(|t| t.as_str()) {
+                            Some("input_text") => serde_json::json!({
+                                "type": "text",
+                                "text": part.get("text").cloned().unwrap_or(serde_json::Value::Null)
+                            }),
+                            Some("input_image") => {
+                                // Responses API image part → Chat Completions
+                                // image part, keeping URL and detail fields.
+                                let url = part
+                                    .pointer("/image_url")
+                                    .and_then(|u| u.as_str())
+                                    .unwrap_or_default();
+                                let mut out = serde_json::json!({
+                                    "type": "image_url",
+                                    "image_url": { "url": url }
+                                });
+                                if let Some(detail) = part.get("detail") {
+                                    out["image_url"]["detail"] = detail.clone();
+                                }
+                                out
+                            }
+                            _ => part.clone(),
+                        }
+                    })
+                    .collect();
+                msg.content = Some(MessageContent::Array(normalized));
             }
             msg
         })
@@ -871,8 +1138,16 @@ pub fn format_responses_sse_done() -> String {
 // =============================================================================
 
 /// Convert an inbound Anthropic Messages API request (sent by Anthropic SDK
-/// clients) into the internal OpenAI-format request
-pub fn convert_anthropic_messages_to_chat(req: &AnthropicMessagesRequest) -> OpenAIChatRequest {
+/// clients) into the internal OpenAI-format request.
+///
+/// `image` blocks are translated into OpenAI `image_url` parts (base64
+/// sources become data URLs), so a vision-capable upstream receives the same
+/// picture the client sent. Images inside `tool_result` blocks have no OpenAI
+/// representation at all — tool messages carry plain string content — and are
+/// an explicit error rather than a silent drop.
+pub fn convert_anthropic_messages_to_chat(
+    req: &AnthropicMessagesRequest,
+) -> Result<OpenAIChatRequest, ProxyError> {
     let mut messages: Vec<OpenAIMessage> = Vec::new();
 
     if let Some(system) = &req.system {
@@ -896,6 +1171,7 @@ pub fn convert_anthropic_messages_to_chat(req: &AnthropicMessagesRequest) -> Ope
             AnthropicInputContent::Blocks(blocks) => {
                 let mut text_parts: Vec<String> = Vec::new();
                 let mut tool_calls: Vec<OpenAIToolCall> = Vec::new();
+                let mut image_parts: Vec<serde_json::Value> = Vec::new();
 
                 for block in blocks {
                     match block.get("type").and_then(|t| t.as_str()).unwrap_or("") {
@@ -929,6 +1205,23 @@ pub fn convert_anthropic_messages_to_chat(req: &AnthropicMessagesRequest) -> Ope
                                 }),
                             });
                         }
+                        "image" => {
+                            // Translate to the OpenAI part shape now, so the
+                            // rest of the pipeline treats this like any other
+                            // vision request. Base64 sources become data URLs;
+                            // URL sources are kept verbatim.
+                            let image = anthropic_image_from_block(block)?;
+                            let url = match image {
+                                VisionImage::Base64 { media_type, data } => {
+                                    format!("data:{};base64,{}", media_type, data)
+                                }
+                                VisionImage::Url(url) => url,
+                            };
+                            image_parts.push(serde_json::json!({
+                                "type": "image_url",
+                                "image_url": { "url": url }
+                            }));
+                        }
                         "tool_result" => {
                             // Tool results are separate OpenAI "tool" messages
                             let tool_use_id = block
@@ -938,13 +1231,30 @@ pub fn convert_anthropic_messages_to_chat(req: &AnthropicMessagesRequest) -> Ope
                                 .to_string();
                             let result_text = match block.get("content") {
                                 Some(serde_json::Value::String(s)) => s.clone(),
-                                Some(serde_json::Value::Array(arr)) => arr
-                                    .iter()
-                                    .filter_map(|part| {
-                                        part.get("text").and_then(|t| t.as_str()).map(String::from)
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n"),
+                                Some(serde_json::Value::Array(arr)) => {
+                                    // Blocks may nest images (screenshots from a
+                                    // computer-use tool, say). OpenAI tool messages
+                                    // carry plain string content, so there is no
+                                    // honest way to forward them.
+                                    for part in arr {
+                                        if part.get("type").and_then(|t| t.as_str())
+                                            == Some("image")
+                                        {
+                                            return Err(ProxyError::UnsupportedContent(
+                                                "tool_result carries an image; OpenAI tool messages cannot express it"
+                                                    .to_string(),
+                                            ));
+                                        }
+                                    }
+                                    arr.iter()
+                                        .filter_map(|part| {
+                                            part.get("text")
+                                                .and_then(|t| t.as_str())
+                                                .map(String::from)
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                }
                                 Some(other) => other.to_string(),
                                 None => String::new(),
                             };
@@ -964,16 +1274,24 @@ pub fn convert_anthropic_messages_to_chat(req: &AnthropicMessagesRequest) -> Ope
                     }
                 }
 
-                if text_parts.is_empty() && tool_calls.is_empty() {
+                if text_parts.is_empty() && tool_calls.is_empty() && image_parts.is_empty() {
                     continue;
                 }
 
+                // Text first, then images, preserving the client's reading order
+                // when the request interleaved them.
+                let mut parts: Vec<serde_json::Value> = text_parts
+                    .into_iter()
+                    .map(|t| serde_json::json!({ "type": "text", "text": t }))
+                    .collect();
+                parts.extend(image_parts);
+
                 messages.push(OpenAIMessage {
                     role: msg.role.clone(),
-                    content: if text_parts.is_empty() {
+                    content: if parts.is_empty() {
                         None
                     } else {
-                        Some(MessageContent::String(text_parts.join("\n")))
+                        Some(MessageContent::Array(parts))
                     },
                     tool_calls: if tool_calls.is_empty() {
                         None
@@ -1026,7 +1344,7 @@ pub fn convert_anthropic_messages_to_chat(req: &AnthropicMessagesRequest) -> Ope
         }
     });
 
-    OpenAIChatRequest {
+    Ok(OpenAIChatRequest {
         model: req.model.clone(),
         messages,
         temperature: req.temperature,
@@ -1037,7 +1355,7 @@ pub fn convert_anthropic_messages_to_chat(req: &AnthropicMessagesRequest) -> Ope
         tools,
         tool_choice,
         ..Default::default()
-    }
+    })
 }
 
 /// Map an OpenAI finish_reason to an Anthropic stop_reason

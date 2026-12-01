@@ -30,6 +30,12 @@ pub enum AttemptFailure {
     /// (e.g. an HTML error page served with status 200). Another upstream may
     /// well be fine, so this is retryable.
     Malformed(String),
+    /// The proxy refused to forward the request at all: it carries content
+    /// this provider cannot express (an image for a text-only upstream, say).
+    /// Surfaced to the client as a 4xx instead of a silently narrowed request.
+    /// Retrying the *same* request against a differently-typed upstream can
+    /// still succeed, so this follows the retry rules like any other failure.
+    Rejected(String),
 }
 
 impl AttemptFailure {
@@ -42,6 +48,7 @@ impl AttemptFailure {
                 StatusCode::from_u16(*code).unwrap_or(StatusCode::BAD_GATEWAY)
             }
             AttemptFailure::Malformed(_) => StatusCode::BAD_GATEWAY,
+            AttemptFailure::Rejected(_) => StatusCode::UNPROCESSABLE_ENTITY,
         }
     }
 
@@ -50,7 +57,10 @@ impl AttemptFailure {
         match self {
             AttemptFailure::Transport(m) => format!("Backend request failed: {m}"),
             AttemptFailure::Status(_, m) => format!("Backend returned error: {m}"),
-            AttemptFailure::Malformed(m) => format!("Backend returned an unusable response: {m}"),
+            AttemptFailure::Malformed(m) => {
+                format!("Backend returned an unusable response: {m}")
+            }
+            AttemptFailure::Rejected(m) => m.clone(),
         }
     }
 
@@ -60,10 +70,25 @@ impl AttemptFailure {
     /// every upstream would reject it identically; retrying only multiplies the
     /// latency of a certain failure. Only the statuses in `retry_on_status`
     /// count, plus anything transport-level, which is upstream-specific.
+    ///
+    /// A [`AttemptFailure::Rejected`] is also request-shaped, but *per
+    /// provider*: an image makes no sense on a text-only upstream yet is the
+    /// whole point on a vision upstream, so the model's other upstreams are
+    /// still worth trying.
     pub fn is_retryable(&self, retry: &RetryConfig) -> bool {
         match self {
             AttemptFailure::Transport(_) | AttemptFailure::Malformed(_) => true,
+            AttemptFailure::Rejected(_) => true,
             AttemptFailure::Status(code, _) => retry.is_retryable_status(*code),
+        }
+    }
+
+    /// Build the rejection for content the proxy will not forward to
+    /// `provider`.
+    pub fn unsupported(err: crate::types::ProxyError) -> Self {
+        match err {
+            crate::types::ProxyError::UnsupportedContent(m) => AttemptFailure::Rejected(m),
+            other => AttemptFailure::Malformed(other.to_string()),
         }
     }
 }

@@ -132,10 +132,12 @@
 - **测试**：`tests/capability_tests.rs` 18 条（解析、各 provider 出口 wire 格式、丢弃报告正误）+ `tests/e2e_tests.rs` 3 条（响应头端到端、透传 provider 无头且参数确实到达上游、Ollama 实收 `options`）。5 次反向注入全部被抓。
 - **遗留**：`logprobs`/`logit_bias` 目前对 openai-compatible 只是透传，不解析响应里的 `logprobs` 结构（保持原样返回，不影响使用）。
 
-### 3.4 多模态（vision）当前被拍平
-- **现状**：`MessageContent::as_string()`（`src/types.rs:49`）只取数组里的 `text`，`image_url` 块被**丢弃**。`anthropic` 入站的 `"image"` 块也没有分支（`grep '"image"'` 为空）。
-- **方案**：`MessageContent` 保留结构化 parts，按 provider 转 `image_url`（OpenAI）、`image` + base64/source（Anthropic）、`inlineData`/`fileData`（Gemini）；不支持的 provider 显式报错而不是静默丢图。
-- **验收**：一条带图的请求在 openai / anthropic / gemini 三条 route 上都能拿到图像描述。
+### 3.4 多模态（vision）当前被拍平 ✅ done（2026-12-01）
+- **做了**：`MessageContent::Array` 保留结构化 parts（不再拍平为字符串）；按 provider 转换图像块——openai-compatible 原样透传 `image_url`，Anthropic 出口转 `image` + base64 `source`（data URL 解出 MIME 与 payload；http URL 无法表达则报错），Gemini 转 `inlineData`（base64）/`fileData`（http URL），Ollama 转 `images` 数组（仅 base64，http URL 报错）。
+- **Anthropic 入站**：`/v1/messages` 的 `"image"` 块增加解析分支（base64 source 转 data URL 的 `image_url` part，url source 保留），不再是 `grep '"image"'` 为空；`tool_result` 内嵌图像无 OpenAI 表达形式，显式报错。
+- **不支持图像的 provider 显式报错**：新增 `ProxyError::UnsupportedContent` → `AttemptFailure::Rejected` → 422（而非静默丢图）；失败时模型的其他类型上游仍可 failover（图像在 vision 上游才有意义，与“请求侧”错误不重试的规则区分开）。Anthropic 入站收到 422 时回 Anthropic 形态错误。
+- **Responses API**：`input_image` parts 不再被拍平丢图，转成 `image_url` parts 进入同一条链路。
+- **验收**：`tests/vision_tests.rs` 13 条——openai/anthropic/gemini/ollama 四条 route 的出口 wire 格式（MockUpstream 记录）、Anthropic 入站 image 块双向、tool_result 内图像拒绝、Responses `input_image`、流式带图、URL 图从 anthropic 向 vision-capable 上游 failover。反向断言：不支持的 provider 422 且上游零请求。
 
 ### 3.5 Anthropic 入站能力补齐
 - **现状**：`convert_anthropic_messages_to_chat`（`src/convert.rs:824`）只处理 `text` / `tool_use` / `tool_result`；`thinking` 块、`cache_control`、`top_k`、`metadata`、`tool_choice` 全部忽略，出站 `AnthropicChatRequest` 也没有 `tool_choice`（`src/types.rs:349`）。
@@ -210,7 +212,7 @@
 |---|---|---|
 | **S0 ✅ 已完成** | 推 pending commit；切 `v0.2.0` 并打 tag；修 §1.1–§1.6 六个缺陷 | 五个端点路径（含 anthropic 入站与 native responses 双模式）端到端验证通过；统计三行落盘；clippy/test/fmt 全绿 |
 | **S1（v0.3.0）** | §3.1 e2e 基建 → §2.1 故障转移 → §2.2 超时 → §2.3 models 并发缓存 → §2.4/2.5 | 压测无挂死；failover 有 e2e 覆盖 |
-| **S2（v0.4.0）** | §3.2 usage 规范 ✅ → §3.3 参数补齐 ✅ → §3.4 多模态 → §3.5 Anthropic 补齐 → §3.6 embeddings | OpenAI/Anthropic 官方 SDK 直连无感 |
+| **S2（v0.4.0）** | §3.2 usage 规范 ✅ → §3.3 参数补齐 ✅ → §3.4 多模态 ✅ → §3.5 Anthropic 补齐 → §3.6 embeddings | OpenAI/Anthropic 官方 SDK 直连无感 |
 | **S3（v0.5.0）** | §4.1 metrics → §4.3 request id → §4.5/4.6 热重载与日志诚实性 → §5 分发 | Grafana 面板可查；ARM 有产物 |
 | **S4（v1.0）** | §6 多租户（先设计文档） | 设计评审通过后再拆实现 |
 

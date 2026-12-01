@@ -111,7 +111,17 @@ pub struct StreamOptions {
 }
 
 /// Content can be a string or an array of content parts (multi-modal format).
-/// When array format is received, it's flattened to a single string.
+///
+/// The array form is kept **structured**: parts are stored as the raw JSON the
+/// client sent, so nothing is lost between parsing and the per-provider
+/// conversion — text, `image_url` blocks, `cache_control` annotations and part
+/// types this proxy does not know yet all survive intact. It used to flatten
+/// every array to its text parts, which silently discarded images: a request
+/// asking about a picture got an answer as if the picture were never there.
+///
+/// Conversion functions decide per part what to forward and build the target
+/// provider's wire shape; anything they cannot represent becomes an explicit
+/// error (`ProxyError::UnsupportedContent`) instead of a silent drop.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MessageContent {
@@ -120,14 +130,58 @@ pub enum MessageContent {
 }
 
 impl MessageContent {
+    /// Flatten to plain text by joining the `text` fields of all text parts.
+    ///
+    /// Non-text parts (images, …) have no representation here; callers that
+    /// must not lose them should match on the parts themselves. The join with
+    /// a single space matches the historical behaviour, which token counting
+    /// and response flattening rely on.
     pub fn as_string(&self) -> String {
         match self {
             MessageContent::String(s) => s.clone(),
             MessageContent::Array(arr) => arr
                 .iter()
-                .filter_map(|v| v.get("text").and_then(|t| t.as_str()))
+                .filter_map(Self::part_text)
                 .collect::<Vec<_>>()
                 .join(" "),
+        }
+    }
+
+    /// The text of one content part, or `None` for non-text parts.
+    ///
+    /// Accepts `"text"` and a missing `type` (some clients send bare
+    /// `{"text": …}` parts); anything else is not text.
+    pub fn part_text(part: &serde_json::Value) -> Option<&str> {
+        let ptype = part.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+        if ptype == "text" {
+            part.get("text").and_then(|t| t.as_str())
+        } else {
+            None
+        }
+    }
+
+    /// The structured parts of this content: a single text part for the
+    /// string form, the raw array otherwise.
+    pub fn parts(&self) -> Vec<serde_json::Value> {
+        match self {
+            MessageContent::String(s) => {
+                vec![serde_json::json!({ "type": "text", "text": s })]
+            }
+            MessageContent::Array(arr) => arr.clone(),
+        }
+    }
+
+    /// Whether any part carries an image (OpenAI `image_url` or Anthropic
+    /// `image` shape).
+    pub fn has_image(&self) -> bool {
+        match self {
+            MessageContent::String(_) => false,
+            MessageContent::Array(arr) => arr.iter().any(|v| {
+                matches!(
+                    v.get("type").and_then(|t| t.as_str()),
+                    Some("image_url") | Some("image")
+                )
+            }),
         }
     }
 
@@ -373,6 +427,21 @@ impl OllamaOptions {
 pub struct OllamaMessage {
     pub role: String,
     pub content: String,
+    /// Base64-encoded images referenced by the prompt (chat API only).
+    /// Empty/absent for text-only turns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+}
+
+impl OllamaMessage {
+    /// A text-only message, as used by tests and text-only conversions.
+    pub fn text(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            images: Vec::new(),
+        }
+    }
 }
 
 /// Ollama tool definition
@@ -495,10 +564,44 @@ pub struct AnthropicThinking {
 }
 
 /// A single message in an Anthropic conversation
+///
+/// Content is either a plain string or the structured block array Anthropic
+/// clients actually send (text, tool_use, tool_result, image, …). It used to
+/// be a bare `String`, which made serde drop every non-text block — including
+/// images — before any conversion could look at them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnthropicMessage {
     pub role: String,
-    pub content: String,
+    #[serde(default)]
+    pub content: AnthropicMessageContent,
+}
+
+/// Anthropic outbound message content: a plain string or an array of blocks
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AnthropicMessageContent {
+    Text(String),
+    Blocks(Vec<serde_json::Value>),
+}
+
+impl Default for AnthropicMessageContent {
+    fn default() -> Self {
+        AnthropicMessageContent::Text(String::new())
+    }
+}
+
+impl AnthropicMessageContent {
+    /// The concatenated text of all text blocks (or the string itself).
+    pub fn as_text(&self) -> String {
+        match self {
+            AnthropicMessageContent::Text(s) => s.clone(),
+            AnthropicMessageContent::Blocks(blocks) => blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join(""),
+        }
+    }
 }
 
 /// Anthropic Messages API response (non-streaming)
@@ -736,13 +839,37 @@ pub struct GeminiContent {
 }
 
 /// Content part for Gemini
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `inlineData` carries base64 media, `fileData` a provider-side URI; both are
+/// the wire shapes the Gemini API requires (camelCase).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct GeminiPart {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function_response: Option<GeminiFunctionResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inline_data: Option<GeminiInlineData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_data: Option<GeminiFileData>,
+}
+
+/// Gemini inline media part: base64-encoded bytes with their MIME type
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiInlineData {
+    pub mime_type: String,
+    pub data: String,
+}
+
+/// Gemini file reference part: a URI the Gemini API can fetch itself
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiFileData {
+    pub file_uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
 }
 
 /// Generation configuration for Gemini
@@ -824,6 +951,12 @@ pub enum ProxyError {
 
     #[error("Format conversion error: {0}")]
     ConversionError(String),
+
+    /// The request carries content this provider cannot express — an image for
+    /// a text-only upstream, say. Surfaced as a 4xx to the caller instead of a
+    /// silent drop: a response that ignored the picture is worse than an error.
+    #[error("Unsupported content: {0}")]
+    UnsupportedContent(String),
 
     #[error("Backend request error: {0}")]
     BackendRequestError(String),
