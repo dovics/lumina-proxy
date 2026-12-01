@@ -173,8 +173,10 @@ jobs:
         with:
           name: Lumina Proxy ${{ github.ref_name }}
           generate_release_notes: true
+          # A semver pre-release tag (vX.Y.Z-rc.1) must not present as a
+          # stable release.
           draft: false
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             ./artifacts/lumina-windows-x86_64/lumina-windows-x86_64.tar.gz
             ./artifacts/lumina-linux-x86_64/lumina-linux-x86_64.tar.gz
