@@ -62,8 +62,6 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-
       # Ephemeral-port headroom for the parallel e2e suite: it binds hundreds
       # of short-lived loopback sockets, and macOS's default 16k ephemeral
       # range with a 30s TIME_WAIT exhausts under the full parallel run —
