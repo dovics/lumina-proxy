@@ -66,15 +66,30 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }}
 
       # One step per test target: a failure names the exact binary in the job
-      # summary, and the always-run upload puts the full output (assertion
-      # messages included) behind the public artifacts API where a log-less
-      # environment can still read it.
+      # summary. Integration tests additionally run one test per process with
+      # `::error` annotations carrying the failure text — annotations are
+      # public on this repo while logs are admin-only, so failures stay
+      # diagnosable from the outside.
       - name: Run tests (lib)
         run: cargo test --release --target ${{ matrix.target }} --lib -- --nocapture 2>&1 | tee test-lib.log
         shell: bash
-      - name: Run tests (integration)
-        run: cargo test --release --target ${{ matrix.target }} --tests -- --nocapture 2>&1 | tee test-integration.log
+      - name: Run integration tests (per test, annotated)
         shell: bash
+        run: |
+          set -u
+          rc_total=0
+          for t in $(cd tests && ls *.rs | sed 's/\.rs$//'); do
+            # tray_tests is #[ignore]-gated (env vars are process-global).
+            [ "$t" = "tray_tests" ] && continue
+            mapfile -t names < <(cargo test --release --test "$t" -- --list 2>/dev/null | grep ': test$' | sed 's/: test$//')
+            for name in "${names[@]}"; do
+              if ! cargo test --release --target ${{ matrix.target }} --test "$t" --exact "$name" --nocapture > per-test-out.txt 2>&1; then
+                echo "::error title=$t::$name failed::$(tail -c 1200 per-test-out.txt | tr '\n' '\n' | tail -12)"
+                rc_total=1
+              fi
+            done
+          done
+          exit $rc_total
       - name: Upload test logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -145,11 +160,26 @@ jobs:
         run: cargo build --release
 
       # See build.yml: per-target steps keep the failing binary named in the
-      # summary; the always-run upload exposes full output via artifacts.
+      # summary; per-test ::error annotations carry failure text to the public
+      # check-run annotations.
       - name: Run tests (lib)
         run: cargo test --release --lib -- --nocapture 2>&1 | tee test-lib.log
-      - name: Run tests (integration)
-        run: cargo test --release --tests -- --nocapture 2>&1 | tee test-integration.log
+      - name: Run integration tests (per test, annotated)
+        shell: bash
+        run: |
+          set -u
+          rc_total=0
+          for t in $(cd tests && ls *.rs | sed 's/\.rs$//'); do
+            [ "$t" = "tray_tests" ] && continue
+            mapfile -t names < <(cargo test --release --test "$t" -- --list 2>/dev/null | grep ': test$' | sed 's/: test$//')
+            for name in "${names[@]}"; do
+              if ! cargo test --release --test "$t" --exact "$name" --nocapture > per-test-out.txt 2>&1; then
+                echo "::error title=$t::$name failed::$(tail -c 1200 per-test-out.txt | tr '\n' '\n' | tail -12)"
+                rc_total=1
+              fi
+            done
+          done
+          exit $rc_total
       - name: Upload test logs
         if: always()
         uses: actions/upload-artifact@v4
