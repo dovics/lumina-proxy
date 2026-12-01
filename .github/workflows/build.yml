@@ -65,52 +65,31 @@ jobs:
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
-      # One step per test target: a failure names the exact binary in the job
-      # summary. Integration tests additionally run one test per process with
-      # `::error` annotations carrying the failure text — annotations are
-      # public on this repo while logs are admin-only, so failures stay
-      # diagnosable from the outside.
-      - name: Run tests (lib)
-        run: cargo test --release --target ${{ matrix.target }} --lib -- --nocapture 2>&1 | tee test-lib.log
-        shell: bash
-      - name: Run integration tests (per test, annotated)
-        shell: bash
-        run: |
-          # Portable sh loop: macOS ships bash 3.2, which has no mapfile. The
-          # rc propagates through the while via the subshell-free pipe into
-          # the step's own exit check below.
-          rc_total=0
-          for t in $(cd tests && ls *.rs | sed 's/\.rs$//'); do
-            # tray_tests is #[ignore]-gated (env vars are process-global).
-            [ "$t" = "tray_tests" ] && continue
-            cargo test --release --target ${{ matrix.target }} --test "$t" -- --list 2>/dev/null \
-              | grep ': test$' | sed 's/: test$//' \
-            | while read -r name; do
-                if ! cargo test --release --target ${{ matrix.target }} --test "$t" -- "$name" --exact --nocapture > per-test-out.txt 2>&1; then
-                  echo "::error title=$t::$name failed::$(tail -c 1200 per-test-out.txt | tail -12)"
-                  echo "$t::$name" >> failed-tests.txt
-                fi
-              done
-          done
-          if [ -f failed-tests.txt ]; then rm -f failed-tests.txt; exit 1; fi
-      - name: Upload test logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-logs-${{ matrix.artifact_name }}
-          path: test-*.log
-          if-no-files-found: ignore
+      # The parallel run is the fast gate; a failure re-runs serially with
+      # output, surfaced as ::error annotations — annotations are public on
+      # this repo while logs are admin-only. (A per-test isolation step was
+      # tried and removed: one cargo invocation per test took 1h44m on
+      # windows while passing everywhere.)
       - name: Run tests
-        # The full parallel run stays the release-shaped gate. On failure,
-        # re-run once serially with output, so the failure text lands in the
-        # public annotations via ::error.
         shell: bash
         run: |
           cargo test --release --target ${{ matrix.target }} || {
-            echo "::error title=parallel cargo test failed::re-running serially for the annotation"
-            cargo test --release --target ${{ matrix.target }} -- --test-threads=1 2>&1 | tail -60
+            echo "::error title=parallel cargo test failed::serial re-run below names the failing test"
+            cargo test --release --target ${{ matrix.target }} -- --test-threads=1 2>&1 \
+              | tee serial-rerun.log \
+              | grep -E "FAILED|panicked at|assertion|left:|right:|error\[|test result: FAILED" \
+              | while IFS= read -r line; do echo "::error title=serial rerun::$line"; done
+            tail -80 serial-rerun.log > serial-rerun-tail.log
             exit 1
           }
+
+      - name: Upload serial rerun tail
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: serial-rerun-${{ matrix.artifact_name }}
+          path: serial-rerun-tail.log
+          if-no-files-found: ignore
 
       - name: Run clippy
         run: cargo clippy --release --target ${{ matrix.target }} -- -D warnings
@@ -171,42 +150,28 @@ jobs:
       - name: Build
         run: cargo build --release
 
-      # See build.yml: per-target steps keep the failing binary named in the
-      # summary; per-test ::error annotations carry failure text to the public
-      # check-run annotations.
-      - name: Run tests (lib)
-        run: cargo test --release --lib -- --nocapture 2>&1 | tee test-lib.log
-      - name: Run integration tests (per test, annotated)
-        shell: bash
-        run: |
-          # Portable sh loop (macOS ships bash 3.2, which has no mapfile).
-          for t in $(cd tests && ls *.rs | sed 's/\.rs$//'); do
-            [ "$t" = "tray_tests" ] && continue
-            cargo test --release --test "$t" -- --list 2>/dev/null \
-              | grep ': test$' | sed 's/: test$//' \
-            | while read -r name; do
-                if ! cargo test --release --test "$t" -- "$name" --exact --nocapture > per-test-out.txt 2>&1; then
-                  echo "::error title=$t::$name failed::$(tail -c 1200 per-test-out.txt | tail -12)"
-                  echo "$t::$name" >> failed-tests.txt
-                fi
-              done
-          done
-          if [ -f failed-tests.txt ]; then rm -f failed-tests.txt; exit 1; fi
-      - name: Upload test logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-logs-arch
-          path: test-*.log
-          if-no-files-found: ignore
+      # See build.yml: the parallel run is the fast gate; a failure re-runs
+      # serially with the failing tests' text surfaced as ::error annotations.
       - name: Run tests
         shell: bash
         run: |
           cargo test --release || {
-            echo "::error title=parallel cargo test failed::re-running serially for the annotation"
-            cargo test --release -- --test-threads=1 2>&1 | tail -60
+            echo "::error title=parallel cargo test failed::serial re-run below names the failing test"
+            cargo test --release -- --test-threads=1 2>&1 \
+              | tee serial-rerun.log \
+              | grep -E "FAILED|panicked at|assertion|left:|right:|error\[|test result: FAILED" \
+              | while IFS= read -r line; do echo "::error title=serial rerun::$line"; done
+            tail -80 serial-rerun.log > serial-rerun-tail.log
             exit 1
           }
+
+      - name: Upload serial rerun tail
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: serial-rerun-arch
+          path: serial-rerun-tail.log
+          if-no-files-found: ignore
 
       - name: Run clippy
         run: cargo clippy --release -- -D warnings
