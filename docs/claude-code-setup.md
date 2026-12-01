@@ -61,5 +61,7 @@ claude -p "Reply with exactly: OK"
 
 - 当前 `routes` 里 `kimi-insightst` 的上游 `Kimi-K2.7-Code` 已下线，已改为该节点现存的
   `deepseek-flash`；如需 Kimi 模型请先在 `https://kimi-prod.insightst.com/v1/models` 确认名称。
-- 上游均无 `api_key`（内网直连），如需鉴权请在 `config.yaml` 补 `api_key`，不要提交真实密钥。
+- 上游 `api_key` 写在 `~/.config/lumina/config.yaml`（仓库里的 `config.yaml` 只放占位符），不要提交真实密钥。
+- 上游模型带思维链（如 GLM-5.3-Flash）：`max_tokens` 太小会被思考吃光、正文为空，
+  Claude Code 侧保持 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` ≥ 16384 即可。
 - 换二进制后需 `systemctl --user restart lumina`；仅改 routes 可 `POST /v1/admin/reload-config` 热加载。
