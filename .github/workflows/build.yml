@@ -76,20 +76,23 @@ jobs:
       - name: Run integration tests (per test, annotated)
         shell: bash
         run: |
-          set -u
+          # Portable sh loop: macOS ships bash 3.2, which has no mapfile. The
+          # rc propagates through the while via the subshell-free pipe into
+          # the step's own exit check below.
           rc_total=0
           for t in $(cd tests && ls *.rs | sed 's/\.rs$//'); do
             # tray_tests is #[ignore]-gated (env vars are process-global).
             [ "$t" = "tray_tests" ] && continue
-            mapfile -t names < <(cargo test --release --test "$t" -- --list 2>/dev/null | grep ': test$' | sed 's/: test$//')
-            for name in "${names[@]}"; do
-              if ! cargo test --release --target ${{ matrix.target }} --test "$t" --exact "$name" --nocapture > per-test-out.txt 2>&1; then
-                echo "::error title=$t::$name failed::$(tail -c 1200 per-test-out.txt | tr '\n' '\n' | tail -12)"
-                rc_total=1
-              fi
-            done
+            cargo test --release --target ${{ matrix.target }} --test "$t" -- --list 2>/dev/null \
+              | grep ': test$' | sed 's/: test$//' \
+            | while read -r name; do
+                if ! cargo test --release --target ${{ matrix.target }} --test "$t" -- "$name" --exact --nocapture > per-test-out.txt 2>&1; then
+                  echo "::error title=$t::$name failed::$(tail -c 1200 per-test-out.txt | tail -12)"
+                  echo "$t::$name" >> failed-tests.txt
+                fi
+              done
           done
-          exit $rc_total
+          if [ -f failed-tests.txt ]; then rm -f failed-tests.txt; exit 1; fi
       - name: Upload test logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -167,19 +170,19 @@ jobs:
       - name: Run integration tests (per test, annotated)
         shell: bash
         run: |
-          set -u
-          rc_total=0
+          # Portable sh loop (macOS ships bash 3.2, which has no mapfile).
           for t in $(cd tests && ls *.rs | sed 's/\.rs$//'); do
             [ "$t" = "tray_tests" ] && continue
-            mapfile -t names < <(cargo test --release --test "$t" -- --list 2>/dev/null | grep ': test$' | sed 's/: test$//')
-            for name in "${names[@]}"; do
-              if ! cargo test --release --test "$t" --exact "$name" --nocapture > per-test-out.txt 2>&1; then
-                echo "::error title=$t::$name failed::$(tail -c 1200 per-test-out.txt | tr '\n' '\n' | tail -12)"
-                rc_total=1
-              fi
-            done
+            cargo test --release --test "$t" -- --list 2>/dev/null \
+              | grep ': test$' | sed 's/: test$//' \
+            | while read -r name; do
+                if ! cargo test --release --test "$t" -- "$name" --exact --nocapture > per-test-out.txt 2>&1; then
+                  echo "::error title=$t::$name failed::$(tail -c 1200 per-test-out.txt | tail -12)"
+                  echo "$t::$name" >> failed-tests.txt
+                fi
+              done
           done
-          exit $rc_total
+          if [ -f failed-tests.txt ]; then rm -f failed-tests.txt; exit 1; fi
       - name: Upload test logs
         if: always()
         uses: actions/upload-artifact@v4
