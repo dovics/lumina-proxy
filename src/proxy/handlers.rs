@@ -598,16 +598,20 @@ pub async fn reload_config_handler(State(state): State<Arc<ProxyState>>) -> impl
     }
 
     let mut warnings = Vec::new();
+    let mut restart_required = Vec::new();
     if new_config.server.port != current_config.server.port {
         warnings.push("Server port change requires server restart to take effect".to_string());
+        restart_required.push("server.port");
     }
     if new_config.server.host != current_config.server.host {
         warnings.push("Server host change requires server restart to take effect".to_string());
+        restart_required.push("server.host");
     }
     if new_config.logging != current_config.logging {
         warnings.push(
             "Logging configuration changes require server restart to take effect".to_string(),
         );
+        restart_required.push("logging");
     }
     if new_config.statistics.stats_file != current_config.statistics.stats_file
         || new_config.statistics.aggregation_interval_secs
@@ -615,10 +619,12 @@ pub async fn reload_config_handler(State(state): State<Arc<ProxyState>>) -> impl
     {
         warnings
             .push("Statistics config changes require server restart to take effect.".to_string());
+        restart_required.push("statistics");
     }
     if new_config.server.proxy != current_config.server.proxy {
         warnings
             .push("Proxy configuration changes require server restart to take effect".to_string());
+        restart_required.push("server.proxy");
     }
 
     // Check for HTTP forward proxy config changes that need restart
@@ -660,12 +666,20 @@ pub async fn reload_config_handler(State(state): State<Arc<ProxyState>>) -> impl
     *state.models_cache.lock().await = None;
     tracing::info!("Configuration reloaded successfully");
 
+    if !restart_required.is_empty() {
+        tracing::warn!(
+            "Restart required for these config changes to take effect: {}",
+            restart_required.join(", ")
+        );
+    }
+
     (
         StatusCode::OK,
         Json(json!({
             "status": "success",
             "message": "Configuration reloaded successfully",
-            "warnings": warnings
+            "warnings": warnings,
+            "restart_required": restart_required
         })),
     )
         .into_response()
@@ -714,6 +728,18 @@ pub async fn get_config_handler(State(state): State<Arc<ProxyState>>) -> impl In
             "enabled": config.statistics.enabled
         },
         "routes": routes,
+        // Which config sections ignore reloads and need a restart to apply.
+        // Lets external automation decide whether a reload was enough or a
+        // restart is due (ROADMAP §4.5).
+        "restart_required_sections": [
+            "server.host",
+            "server.port",
+            "logging",
+            "server.proxy",
+            "http_forward_proxy",
+            "statistics.stats_file",
+            "statistics.aggregation_interval_secs"
+        ],
         "metadata": {
             "version": config.version,
             "loaded_at": config.loaded_at.to_rfc3339()

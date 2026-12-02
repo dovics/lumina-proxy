@@ -14,13 +14,12 @@ use anyhow::Result;
 use arc_swap::ArcSwap;
 use axum::Router;
 use axum::routing::{get, post};
-use tower_http::cors::{Any, CorsLayer};
 
 use crate::auth::auth_middleware;
 use crate::config::Config;
 use crate::proxy::{
     ProxyState, admin_stats_handler, audio_transcriptions_handler, completions_handler,
-    count_tokens_handler, embeddings_handler, get_config_handler, healthz_handler,
+    cors_middleware, count_tokens_handler, embeddings_handler, get_config_handler, healthz_handler,
     messages_handler, models_handler, proxy_handler, reload_config_handler, request_id_middleware,
     responses_handler, stats_dashboard_handler,
 };
@@ -87,9 +86,12 @@ pub async fn build_state(
 
 /// Wire every route and middleware layer into a router.
 ///
-/// Layer order matters: axum applies layers in reverse, so CORS is added after
-/// auth and therefore runs first — that is what lets an OPTIONS preflight
-/// through without a token.
+/// Layer order matters: axum applies layers in reverse, so the CORS
+/// middleware is added after auth and therefore runs before it — that is what
+/// lets an OPTIONS preflight through without a token. Unlike the old
+/// startup-built `tower_http` CORS layer, the middleware reads
+/// `server.cors` on every request, so config reloads take effect immediately
+/// (ROADMAP §4.5).
 pub fn build_router(state: Arc<ProxyState>) -> Router {
     let config = state.config.load();
 
@@ -138,24 +140,14 @@ pub fn build_router(state: Arc<ProxyState>) -> Router {
     // upstream sent back under the same name.
     router = router.layer(axum::middleware::from_fn(request_id_middleware));
 
-    if let Some(cors_config) = &config.server.cors
-        && cors_config.enabled
-    {
-        let mut cors = CorsLayer::new().allow_headers(Any).allow_methods(Any);
-
-        match &cors_config.origins {
-            Some(origins) if !origins.iter().any(|o| o == "*") => {
-                let origin_list: Vec<_> = origins
-                    .iter()
-                    .map(|s| s.parse().expect("Invalid origin URL"))
-                    .collect();
-                cors = cors.allow_origin(origin_list);
-            }
-            _ => cors = cors.allow_origin(Any),
-        }
-
-        router = router.layer(cors);
-    }
+    // Outermost of all: a preflight short-circuits here, before auth and
+    // before the request-ID layer — same position the old startup-built
+    // tower-http CORS layer occupied. Reads config per request, so reloads
+    // apply without a restart.
+    router = router.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        cors_middleware,
+    ));
 
     router.with_state(state)
 }

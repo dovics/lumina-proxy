@@ -288,6 +288,125 @@ routes:
     let _ = std::fs::remove_file(&path);
 }
 
+/// Config changes that only a restart applies are reported twice over:
+/// a human-readable warning and a machine-readable `restart_required` list
+/// the response (ROADMAP §4.5) — so external automation can tell a hot
+/// reload from a partial one without parsing English sentences.
+#[tokio::test]
+async fn reload_reports_restart_required_sections() {
+    let upstream = MockUpstream::with_reply(Reply::Json(openai_reply("hi", 1, 1))).await;
+
+    let template = |port: u16| {
+        format!(
+            r#"
+server:
+  host: "127.0.0.1"
+  port: {port}
+logging:
+  level: "warn"
+statistics:
+  enabled: false
+routes:
+  - model_name: "m"
+    provider_type: "openai-compatible"
+    url: "{url}/v1/chat/completions"
+    api_key: "k"
+    enabled: true
+"#,
+            url = upstream.url
+        )
+    };
+
+    let path = std::env::temp_dir().join(format!(
+        "lumina-e2e-restart-{}.yaml",
+        common::unique_suffix()
+    ));
+    std::fs::write(&path, template(18080)).unwrap();
+
+    let config = lumina::config::Config::load_and_validate(path.to_str().unwrap()).unwrap();
+    let shared = std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(config));
+    let state = lumina::server::build_state(shared, path.to_string_lossy().to_string())
+        .await
+        .unwrap();
+    let router = lumina::server::build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Change server.port (restart-only) and nothing else.
+    std::fs::write(&path, template(18081)).unwrap();
+    let resp = client
+        .post(format!("{base}/v1/admin/reload-config"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "reload must succeed");
+    let body: Value = resp.json().await.unwrap();
+
+    assert_eq!(
+        body["restart_required"],
+        json!(["server.port"]),
+        "a port change must be reported as restart-required"
+    );
+    assert_eq!(body["warnings"].as_array().map(Vec::len), Some(1));
+
+    // A reload with no restart-only change reports an empty list.
+    std::fs::write(&path, template(18081)).unwrap();
+    let resp = client
+        .post(format!("{base}/v1/admin/reload-config"))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["restart_required"],
+        json!([]),
+        "no restart-only change means an empty restart_required"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// GET /v1/admin/config exposes which sections ignore reloads, so callers
+/// can see up front whether their planned change will need a restart.
+#[tokio::test]
+async fn admin_config_lists_restart_required_sections() {
+    let upstream = MockUpstream::with_reply(Reply::Json(openai_reply("hi", 1, 1))).await;
+    let routes = format!(
+        r#"routes:
+  - model_name: "m"
+    provider_type: "openai-compatible"
+    url: "{url}/v1/chat/completions"
+    api_key: "k"
+    enabled: true"#,
+        url = upstream.url
+    );
+    let (server, _) = TestServer::start(&routes, "").await;
+
+    let resp = server
+        .client
+        .get(server.url("/v1/admin/config"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+
+    let sections = body["restart_required_sections"]
+        .as_array()
+        .expect("restart_required_sections must be a list");
+    assert!(
+        sections
+            .iter()
+            .any(|s| s == "server.port" || s == "server.host" || s == "logging"),
+        "the well-known restart-only sections must be listed"
+    );
+}
+
 #[tokio::test]
 async fn invalid_config_reload_keeps_old_config_active() {
     let upstream = MockUpstream::with_reply(Reply::Json(openai_reply("still-works", 1, 1))).await;

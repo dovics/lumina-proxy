@@ -71,7 +71,9 @@ logging:
     enabled: true          # 启用文件日志
     path: "./lumina.log"   # 日志文件路径
     rotation: "daily"      # 轮转策略: "daily", "size", "never"
-    max_size_mb: 100       # 按大小轮转时的最大大小
+    #                       "size" 按大小轮转：达到 max_size_mb 后把当前文件挪为
+    #                       <path>.1、<path>.2、...（保留 max_files 代），并开启新文件
+    max_size_mb: 100       # 按大小轮转时的最大大小（仅 rotation: "size" 时使用）
     max_files: 5           # 保留最多多少个轮转文件
 
 # 统计持久化配置

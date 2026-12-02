@@ -99,6 +99,27 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   row now carries `last_request_id`, the ID of the most recent request in the
   aggregation window, joining a stats line with the log lines and upstream
   records of that request.
+- **CORS is hot-reloadable.** The CORS layer was built once from the startup
+  config snapshot, so changing `server.cors` and reloading had no effect —
+  silently, with not even a reload warning. CORS is now read from the config
+  on every request: a reload applies it to the very next request, preflights
+  are still answered without a token, and origin lists (including `["*"]`)
+  behave as before.
+- **`rotation: "size"` rotates by size.** The log rotation setting silently
+  fell back to daily rotation (tracing-appender 0.2 only supports time-based
+  rotation). Size rotation is now real: when the active log file would exceed
+  `max_size_mb`, older generations shift up (`<path>.1`, `<path>.2`, ...), the
+  generation beyond `max_files` is deleted, and a fresh active file takes
+  over — the active log always stays at the configured path. `validate()`
+  rejects the incoherent combinations instead of guessing: `rotation: "size"`
+  with `max_size_mb` missing or 0, and `max_files: 0`.
+- **Restart-only config changes are machine-readable.** `POST
+  /v1/admin/reload-config` returns a `restart_required` array listing the
+  config paths whose change a restart must apply (`server.port`, `logging`,
+  `server.proxy`, `http_forward_proxy`, statistics file settings) — empty when
+  every change applied immediately — and `GET /v1/admin/config` exposes the
+  `restart_required_sections` set up front, so automation can tell a hot
+  reload from a partial one without parsing the English warnings.
 
 ## [0.3.1] - 2026-12-01
 

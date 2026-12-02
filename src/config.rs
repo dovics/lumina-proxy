@@ -460,6 +460,31 @@ impl Config {
             }
         }
 
+        // Validate logging: rotation/size combinations must be coherent, so
+        // a config never silently means something other than what it says.
+        if let Some(file) = &self.logging.file
+            && file.enabled
+        {
+            let rotation = file.rotation.unwrap_or(RotationStrategy::Never);
+            if rotation == RotationStrategy::Size {
+                let mb = file.max_size_mb.unwrap_or(0);
+                if mb == 0 {
+                    return Err(
+                        "logging.file.max_size_mb must be >= 1 when rotation is \"size\""
+                            .to_string(),
+                    );
+                }
+            }
+            if let Some(max_files) = file.max_files
+                && max_files == 0
+            {
+                return Err(
+                    "logging.file.max_files must be >= 1 (0 would delete every rotated file)"
+                        .to_string(),
+                );
+            }
+        }
+
         // Validate logging level
         let valid_levels = ["trace", "debug", "info", "warn", "error"];
         if !valid_levels.contains(&self.logging.level.to_lowercase().as_str()) {

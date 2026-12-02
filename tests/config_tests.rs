@@ -216,6 +216,103 @@ routes:
 }
 
 #[test]
+fn test_rotation_size_without_max_size_mb_is_rejected() {
+    let yaml = r#"
+server:
+  port: 8080
+  host: "0.0.0.0"
+
+logging:
+  level: "info"
+  file:
+    enabled: true
+    path: "./app.log"
+    rotation: "size"
+
+statistics:
+  enabled: false
+
+routes:
+  - model_name: "m"
+    provider_type: "openai"
+    base_url: "https://api.openai.com/v1"
+    enabled: true
+"#;
+    let config: Config = serde_yaml::from_str(yaml).unwrap();
+    let err = config
+        .validate()
+        .expect_err("rotation size without max_size_mb must be rejected");
+    assert!(
+        err.contains("max_size_mb"),
+        "error must name the offending field, got: {err}"
+    );
+}
+
+#[test]
+fn test_rotation_size_with_max_size_mb_is_accepted() {
+    let yaml = r#"
+server:
+  port: 8080
+  host: "0.0.0.0"
+
+logging:
+  level: "info"
+  file:
+    enabled: true
+    path: "./app.log"
+    rotation: "size"
+    max_size_mb: 100
+    max_files: 5
+
+statistics:
+  enabled: false
+
+routes:
+  - model_name: "m"
+    provider_type: "openai"
+    base_url: "https://api.openai.com/v1"
+    enabled: true
+"#;
+    let config: Config = serde_yaml::from_str(yaml).unwrap();
+    config
+        .validate()
+        .expect("coherent size-rotation config must validate");
+}
+
+#[test]
+fn test_zero_max_files_is_rejected() {
+    let yaml = r#"
+server:
+  port: 8080
+  host: "0.0.0.0"
+
+logging:
+  level: "info"
+  file:
+    enabled: true
+    path: "./app.log"
+    rotation: "size"
+    max_size_mb: 100
+    max_files: 0
+
+statistics:
+  enabled: false
+
+routes:
+  - model_name: "m"
+    provider_type: "openai"
+    base_url: "https://api.openai.com/v1"
+    enabled: true
+"#;
+    let config: Config = serde_yaml::from_str(yaml).unwrap();
+    let err = config.validate().expect_err("max_files 0 must be rejected");
+    assert!(
+        err.contains("max_files"),
+        "error must name the offending field, got: {err}"
+    );
+}
+
+#[test]
 fn test_weight_defaults_to_one() {
     let yaml = r#"
 server:

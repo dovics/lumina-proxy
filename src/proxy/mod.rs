@@ -11,6 +11,7 @@
 //! - `in_flight`: in-flight request gauge (ROADMAP §4.1)
 //! - `models_cache`: short-lived cache for the `/v1/models` payload
 //! - `request_id`: per-request ID propagation (ROADMAP §4.3)
+//! - `cors`: per-request CORS middleware, hot-reloadable (ROADMAP §4.5)
 //! - `messages`: inbound Anthropic Messages API endpoints
 //! - `passthrough`: OpenAI-shaped passthrough endpoints (embeddings,
 //!   completions, audio transcriptions)
@@ -20,6 +21,7 @@
 
 pub mod admin;
 pub mod auth_headers;
+pub mod cors;
 pub mod dropped_params;
 pub mod failover;
 pub mod handlers;
@@ -38,6 +40,7 @@ pub mod url;
 // Re-export commonly used items
 pub use admin::{admin_stats_handler, healthz_handler, stats_dashboard_handler};
 pub use auth_headers::{apply_auth, auth_headers};
+pub use cors::cors_middleware;
 pub use failover::{AttemptFailure, AttemptResult, candidates, failure_response, with_failover};
 pub use handlers::{
     get_config_handler, models_handler, proxy_handler, reload_config_handler, responses_handler,
