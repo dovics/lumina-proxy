@@ -176,10 +176,10 @@ where
                     error = %failure.message(),
                     "Upstream attempt failed"
                 );
+                record_failed_attempt(state, model, route, index + 1, &failure).await;
 
                 if !retryable {
                     // Retrying cannot help: record it and stop.
-                    let _ = state;
                     return Err(failure);
                 }
 
@@ -200,6 +200,47 @@ pub fn failure_response(failure: AttemptFailure) -> (StatusCode, Json<serde_json
         status,
         Json(serde_json::json!({ "error": failure.message() })),
     )
+}
+
+/// Record a failed upstream attempt in statistics, so the dashboard can show
+/// upstream error rates, the 4xx/5xx split and how often failover had to
+/// retry — none of which the success path records (it never sees the
+/// failures that led to it). A no-op when statistics are off.
+async fn record_failed_attempt(
+    state: &ProxyState,
+    model: &str,
+    route: &RouteConfig,
+    attempt: usize,
+    failure: &AttemptFailure,
+) {
+    let writer = state.stats_writer.load();
+    let Some(writer) = writer.as_ref() else {
+        return;
+    };
+    let http_status = match failure {
+        AttemptFailure::Status(code, _) => Some(*code),
+        _ => None,
+    };
+    let metric = crate::stats::RequestMetrics {
+        model: model.to_string(),
+        provider: format!("{:?}", route.provider_type).to_lowercase(),
+        upstream: route.upstream_label().to_string(),
+        request_id: None,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        duration_ms: 0,
+        ttft_ms: None,
+        tpot_ms: None,
+        status: "error".to_string(),
+        http_status,
+        attempt: attempt as u32,
+    };
+    if let Err(e) = writer.write_metric(metric).await {
+        tracing::warn!(
+            "Failed to write statistics for failed upstream attempt: {}",
+            e
+        );
+    }
 }
 
 /// Candidates to try for `model`, honouring the config snapshot taken at
@@ -440,6 +481,7 @@ mod tests {
             client: reqwest::Client::new(),
             stats_writer: std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(None)),
             models_cache: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            in_flight: crate::proxy::in_flight::InFlightGauge::new(),
         }
     }
 }

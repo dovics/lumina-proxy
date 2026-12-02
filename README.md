@@ -261,10 +261,23 @@ transcript = client.audio.transcriptions.create(model="whisper", file=audio)
 |--------|------|-------------|
 | POST | `/v1/admin/reload-config` | Reload configuration file |
 | GET | `/v1/admin/config` | Get current configuration (redacted) |
+| GET | `/v1/admin/stats` | Statistics since process start (JSON; auth required) |
+| GET | `/stats` | Statistics dashboard (self-contained HTML shell, no data) |
+| GET | `/healthz` | Process liveness check (open, for monitors) |
 
 **Reload config example**:
 ```bash
 curl -X POST http://localhost:8080/v1/admin/reload-config
+```
+
+**Statistics dashboard**: open `http://localhost:8080/stats` in a browser, or
+use the tray menu's "Open Dashboard" item. The page itself carries no data —
+it prompts once for the `auth_token` (kept in the browser's `localStorage`)
+and fetches `/v1/admin/stats` same-origin, so the token never appears in the
+page source. Scripts can consume the same JSON directly:
+
+```bash
+curl -H "Authorization: Bearer <lumina auth_token>" http://localhost:8080/v1/admin/stats
 ```
 
 ## Cross-Platform System Tray
@@ -273,6 +286,7 @@ Lumina displays a system tray icon on **Windows, macOS, and Linux** with:
 - View server address
 - Quick config reload
 - Open config file in default editor
+- Open the statistics dashboard in the default browser
 - Show current config summary
 - Exit application
 - **Internationalization**: Chinese/English menu based on system language (LANG environment variable)

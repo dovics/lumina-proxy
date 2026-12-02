@@ -8,17 +8,22 @@
 //! - `streaming`: Streaming request handling
 //! - `responses_convert`: Responses API conversion utilities
 //! - `failover`: upstream retry/failover across weighted candidates
+//! - `in_flight`: in-flight request gauge (ROADMAP §4.1)
 //! - `models_cache`: short-lived cache for the `/v1/models` payload
 //! - `request_id`: per-request ID propagation (ROADMAP §4.3)
 //! - `messages`: inbound Anthropic Messages API endpoints
 //! - `passthrough`: OpenAI-shaped passthrough endpoints (embeddings,
 //!   completions, audio transcriptions)
+//! - `admin`: statistics surface — `/v1/admin/stats` JSON API and the `/stats`
+//!   dashboard shell
 //! - `handlers`: HTTP handlers for proxy endpoints
 
+pub mod admin;
 pub mod auth_headers;
 pub mod dropped_params;
 pub mod failover;
 pub mod handlers;
+pub mod in_flight;
 pub mod messages;
 pub mod models_cache;
 pub mod non_streaming;
@@ -31,11 +36,13 @@ pub mod tools;
 pub mod url;
 
 // Re-export commonly used items
+pub use admin::{admin_stats_handler, healthz_handler, stats_dashboard_handler};
 pub use auth_headers::{apply_auth, auth_headers};
 pub use failover::{AttemptFailure, AttemptResult, candidates, failure_response, with_failover};
 pub use handlers::{
     get_config_handler, models_handler, proxy_handler, reload_config_handler, responses_handler,
 };
+pub use in_flight::{InFlightGauge, in_flight_middleware};
 pub use messages::{count_tokens_handler, messages_handler};
 pub use models_cache::{CacheEntry, DEFAULT_TTL};
 pub use non_streaming::handle_non_streaming;

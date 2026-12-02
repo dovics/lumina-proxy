@@ -77,6 +77,8 @@ async fn aggregation_task_actually_writes_the_stats_file() {
             ttft_ms: Some(50),
             tpot_ms: Some(30.0),
             status: "success".to_string(),
+            http_status: Some(200),
+            attempt: 1,
         })
         .await
         .unwrap();
@@ -138,6 +140,8 @@ async fn disabled_statistics_writes_nothing() {
             ttft_ms: None,
             tpot_ms: None,
             status: "success".to_string(),
+            http_status: Some(200),
+            attempt: 1,
         })
         .await
         .unwrap();

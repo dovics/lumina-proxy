@@ -602,6 +602,14 @@ statistics:
         Self::spawn_from_yaml("lumina-e2e-custom", &yaml).await
     }
 
+    /// Write a complete config (server + logging + statistics + routes, all
+    /// caller-supplied) to a temp file and serve it. For tests that need full
+    /// control — e.g. an enabled `statistics:` block, which the default
+    /// `start` constructor pins to disabled.
+    pub async fn spawn_yaml(yaml: &str) -> Self {
+        Self::spawn_from_yaml("lumina-e2e-full", yaml).await
+    }
+
     /// Write `yaml` to a temp file, assemble the real state and router, and
     /// serve them on an ephemeral port. Shared by every constructor below.
     async fn spawn_from_yaml(prefix: &str, yaml: &str) -> Self {

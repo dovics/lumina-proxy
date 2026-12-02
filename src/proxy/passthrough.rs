@@ -275,6 +275,8 @@ async fn write_passthrough_metric(
         ttft_ms: None,
         tpot_ms: None,
         status: "success".to_string(),
+        http_status: Some(200),
+        attempt: 1,
     };
     if let Err(e) = writer.write_metric(metric).await {
         tracing::warn!("Failed to write statistics for passthrough request: {}", e);

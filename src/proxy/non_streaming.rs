@@ -246,6 +246,8 @@ async fn attempt_non_streaming(
             ttft_ms: None,
             tpot_ms: None,
             status: "success".to_string(),
+            http_status: Some(200),
+            attempt: 1,
         };
         if let Err(e) = stats_writer.write_metric(metric).await {
             tracing::warn!("Failed to write statistics: {}", e);
