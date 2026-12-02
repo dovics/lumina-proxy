@@ -144,6 +144,28 @@ cargo test
 cargo fmt --check
 ```
 
+## Git Commit Convention
+
+**One task, one commit.** Develop freely with multiple local commits if
+convenient, but before pushing — at the latest when handing the task back —
+squash everything belonging to the task into a single commit whose message
+covers the whole task:
+
+```bash
+# squash everything since the task's base into one commit
+# (base = the commit the task started from, e.g. origin/main)
+git reset --soft <base>
+git commit
+
+# rewriting commits that were already pushed requires --force-with-lease
+git push --force-with-lease origin HEAD:main
+```
+
+Squashing changes no file content: `reset --soft` re-commits the exact same
+tree, so test results and review diffs stay valid. Verify the tree is
+identical (`git rev-parse HEAD^{tree}` before and after) whenever the
+squashed commits were already pushed.
+
 ## Key Files to Reference
 
 - `config.yaml` - Example configuration with all provider types
