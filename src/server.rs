@@ -21,7 +21,7 @@ use crate::config::Config;
 use crate::proxy::{
     ProxyState, audio_transcriptions_handler, completions_handler, count_tokens_handler,
     embeddings_handler, get_config_handler, messages_handler, models_handler, proxy_handler,
-    reload_config_handler, responses_handler,
+    reload_config_handler, request_id_middleware, responses_handler,
 };
 use crate::stats::StatsWriter;
 
@@ -119,6 +119,11 @@ pub fn build_router(state: Arc<ProxyState>) -> Router {
             auth_middleware,
         ));
     }
+
+    // Outermost, so a request that fails in the auth middleware is still
+    // tagged with its ID, and the ID echoed here wins over anything an
+    // upstream sent back under the same name.
+    router = router.layer(axum::middleware::from_fn(request_id_middleware));
 
     if let Some(cors_config) = &config.server.cors
         && cors_config.enabled

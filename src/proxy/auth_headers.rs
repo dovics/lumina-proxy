@@ -7,6 +7,7 @@
 //! module existed.
 
 use crate::config::{ProviderType, RouteConfig};
+use crate::proxy::request_id::REQUEST_ID_HEADER;
 
 /// Anthropic API version header value. Anthropic requires this on every
 /// request; the value is stable for the Messages API.
@@ -38,12 +39,20 @@ pub fn auth_headers(route: &RouteConfig) -> Vec<(&'static str, String)> {
 }
 
 /// Apply the provider-specific auth headers to an outgoing request.
+///
+/// `request_id` is forwarded as `x-request-id` when present, so the upstream
+/// can correlate its own logs with the proxy's — the cross-service half of
+/// request-ID propagation (ROADMAP §4.3).
 pub fn apply_auth(
     mut builder: reqwest::RequestBuilder,
     route: &RouteConfig,
+    request_id: Option<&str>,
 ) -> reqwest::RequestBuilder {
     for (name, value) in auth_headers(route) {
         builder = builder.header(name, value);
+    }
+    if let Some(request_id) = request_id {
+        builder = builder.header(REQUEST_ID_HEADER, request_id);
     }
     builder
 }
@@ -119,5 +128,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn request_id_is_forwarded_when_present() {
+        let request = apply_auth(
+            reqwest::Client::new().post("http://localhost"),
+            &route(ProviderType::OpenAiCompatible, Some("k")),
+            Some("req-42"),
+        )
+        .build()
+        .unwrap();
+        assert_eq!(
+            request
+                .headers()
+                .get(REQUEST_ID_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("req-42")
+        );
+    }
+
+    #[test]
+    fn no_request_id_adds_no_header() {
+        let request = apply_auth(
+            reqwest::Client::new().post("http://localhost"),
+            &route(ProviderType::OpenAiCompatible, Some("k")),
+            None,
+        )
+        .build()
+        .unwrap();
+        assert!(request.headers().get(REQUEST_ID_HEADER).is_none());
     }
 }
