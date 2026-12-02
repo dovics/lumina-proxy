@@ -145,9 +145,12 @@
 - **流式修复**：真实 Anthropic SSE 的 `id`/`model` 只在 `message_start` 帧——旧结构每帧必填，导致除首帧外全部解析失败被静默丢弃；改为事件形态全可选，空帧跳过不再以错误块透出。`thinking_delta` 计入 output tokens 并以 thinking 块转发给 Anthropic 客户端（OpenAI 侧为 `delta.reasoning`）。
 - **验收**：Claude Code 的 tool_choice / thinking 场景跑通。`tests/wire_format_tests.rs` +8（真实 Claude Code 载荷入站 → 各 provider 出站 wire 断言、cache_control 往返、tool 对话往返、真实 SSE 帧形态）；`tests/vision_tests.rs` +6 e2e（MockUpstream 记录 wire：thinking/top_k/metadata/tool_choice/cache_control 到 anthropic 上游、top_k 到 gemini、named tool_choice 到 openai、tool 对话往返、thinking_delta 流式转发）。全量 209 测试绿。
 
-### 3.6 补充端点
-- `/v1/embeddings`（RAG/工具链刚需，纯透传即可）、`/v1/completions`（legacy SDK）、`/v1/audio/transcriptions`（透传）暂缺。
-- 建议顺序：embeddings → completions → audio，全部做成"按 route 透传 + 统计"，不做格式转换。
+### 3.6 补充端点 ✅ done（2026-12-02）
+- **做了**：`/v1/embeddings`、`/v1/completions`（legacy SDK）、`/v1/audio/transcriptions`（multipart）三个补充端点，全部「按 route 透传 + 统计」，不做格式转换——请求体除 `model` 别名改写外原样到达上游，上游响应（含错误体与状态码）原样返回。
+- **路由诚实**：仅 openai / openai-compatible 且配置了 `base_url` 的 route 可服务（URL 由 base_url 拼端点路径）；anthropic/gemini/ollama route 收到透传请求回 **422** 并指名限制，不做静默转换；failover 规则照常（模型的其他 OpenAI 形态上游仍可接管）。
+- **multipart 处理**：音频上传按原 boundary 与 Content-Type 转发；因路由依据的 `model` 表单字段在 SDK 生成体中位于文件部分**之后**（openai-python 先 file 后 model），真流式不可行——采用 64MB 有界缓冲（高于主流音频 API 自身的 25MB 上限），超限回具名 422 而非无界缓冲；`model` 字段在缓冲区内做精确字节级改写，不触碰二进制文件部分。
+- **统计**：透传请求与其他端点同样落 stats.jsonl（model 维度为端点路径，优先采用上游 `usage`，embeddings 估 `input`/`prompt` 的 prompt tokens；transcription 非 verbose 模式如实记 0）。
+- **验收**：`tests/passthrough_tests.rs` 16 条——embeddings/completions 对 openai-compatible 的 wire 透传与 alias 改写、anthropic route 422 且上游零请求、anthropic→openai-compatible failover、上游错误透传、auth 四态、404/400/422 错误信息、multipart 逐字节转发与 model 别名改写、统计落盘（上游 usage 优先）。全量 230 测试绿。
 
 ---
 
@@ -213,7 +216,7 @@
 |---|---|---|
 | **S0 ✅ 已完成** | 推 pending commit；切 `v0.2.0` 并打 tag；修 §1.1–§1.6 六个缺陷 | 五个端点路径（含 anthropic 入站与 native responses 双模式）端到端验证通过；统计三行落盘；clippy/test/fmt 全绿 |
 | **S1（v0.3.0）** | §3.1 e2e 基建 → §2.1 故障转移 → §2.2 超时 → §2.3 models 并发缓存 → §2.4/2.5 | 压测无挂死；failover 有 e2e 覆盖 |
-| **S2（v0.4.0）** | §3.2 usage 规范 ✅ → §3.3 参数补齐 ✅ → §3.4 多模态 ✅ → §3.5 Anthropic 补齐 ✅ → §3.6 embeddings | OpenAI/Anthropic 官方 SDK 直连无感 |
+| **S2（v0.4.0）** | §3.2 usage 规范 ✅ → §3.3 参数补齐 ✅ → §3.4 多模态 ✅ → §3.5 Anthropic 补齐 ✅ → §3.6 补充端点 ✅ | OpenAI/Anthropic 官方 SDK 直连无感 |
 | **S3（v0.5.0）** | §4.1 metrics → §4.3 request id → §4.5/4.6 热重载与日志诚实性 → §5 分发 | Grafana 面板可查；ARM 有产物 |
 | **S4（v1.0）** | §6 多租户（先设计文档） | 设计评审通过后再拆实现 |
 

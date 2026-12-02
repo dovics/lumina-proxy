@@ -8,6 +8,25 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Passthrough endpoints: `/v1/embeddings`, `/v1/completions`,
+  `/v1/audio/transcriptions`.** RAG pipelines, legacy SDKs and voice tooling
+  no longer have to leave the proxy. Requests are forwarded to the model's
+  upstream **without format conversion** — the body is forwarded verbatim
+  except the `model` alias rewrite, and the upstream's own response (or its
+  error, status code included) is returned as received. Routes whose provider
+  does not speak the OpenAI wire format (anthropic/gemini/ollama) answer 422
+  naming that limit instead of silently converting or dropping, and failover
+  still applies across the model's OpenAI-shaped upstreams. Multipart audio
+  uploads are forwarded with their original boundary and `Content-Type`; the
+  body is buffered up to 64 MB (above the 25 MB limit every mainstream audio
+  API applies) — true streaming is impossible because the route is picked
+  from the `model` form field, which SDKs place *after* the file part, and
+  oversized uploads get a named 422 instead of unbounded buffering.
+  Statistics record every served passthrough request (endpoint as the model
+  dimension, upstream usage preferred over local estimates — embeddings
+  report `prompt_tokens`, transcriptions their usage when in verbose mode).
+  A chat-only `url` route cannot serve passthrough endpoints (a chat URL says
+  nothing about where embeddings live); a `base_url` route composes them.
 - **Anthropic inbound: thinking, `top_k`, `metadata`, named `tool_choice` and
   `cache_control` are honoured instead of ignored.** A Claude Code conversation
   (the documented primary client of `POST /v1/messages`) leaned on all of

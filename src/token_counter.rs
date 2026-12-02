@@ -10,6 +10,15 @@ lazy_static::lazy_static! {
     static ref DEFAULT_TOKENIZER: CoreBPE = cl100k_base().expect("Failed to initialize cl100k_base tokenizer");
 }
 
+/// Count tokens in a plain string with the default tokenizer.
+///
+/// The passthrough endpoints (`/v1/embeddings`' `input`, `/v1/completions`'
+/// `prompt`) carry raw strings rather than chat messages, so the fallback
+/// estimate for their statistics cannot go through `count_prompt_tokens`.
+pub fn count_text_tokens(text: &str) -> usize {
+    DEFAULT_TOKENIZER.encode_with_special_tokens(text).len()
+}
+
 /// Count tokens in an OpenAI chat request prompt
 ///
 /// Uses the appropriate tokenizer for the model, or defaults to `cl100k_base`

@@ -19,8 +19,9 @@ use tower_http::cors::{Any, CorsLayer};
 use crate::auth::auth_middleware;
 use crate::config::Config;
 use crate::proxy::{
-    ProxyState, count_tokens_handler, get_config_handler, messages_handler, models_handler,
-    proxy_handler, reload_config_handler, responses_handler,
+    ProxyState, audio_transcriptions_handler, completions_handler, count_tokens_handler,
+    embeddings_handler, get_config_handler, messages_handler, models_handler, proxy_handler,
+    reload_config_handler, responses_handler,
 };
 use crate::stats::StatsWriter;
 
@@ -90,14 +91,27 @@ pub async fn build_state(
 pub fn build_router(state: Arc<ProxyState>) -> Router {
     let config = state.config.load();
 
+    // The `Bytes` extractor caps bodies at 2MB by default, which every
+    // audio upload blows past (OpenAI's own transcription APIs accept 25MB).
+    // Each handler still enforces its own 100MB sanity cap; the audio
+    // endpoint additionally enforces the multipart scan cap.
+    let body_limit = axum::extract::DefaultBodyLimit::max(100 * 1024 * 1024);
+
     let mut router = Router::new()
         .route("/v1/chat/completions", post(proxy_handler))
+        .route("/v1/completions", post(completions_handler))
+        .route("/v1/embeddings", post(embeddings_handler))
+        .route(
+            "/v1/audio/transcriptions",
+            post(audio_transcriptions_handler),
+        )
         .route("/v1/responses", post(responses_handler))
         .route("/v1/messages", post(messages_handler))
         .route("/v1/messages/count_tokens", post(count_tokens_handler))
         .route("/v1/models", get(models_handler))
         .route("/v1/admin/reload-config", post(reload_config_handler))
-        .route("/v1/admin/config", get(get_config_handler));
+        .route("/v1/admin/config", get(get_config_handler))
+        .layer(body_limit);
 
     if config.server.auth_token.is_some() {
         router = router.layer(axum::middleware::from_fn_with_state(

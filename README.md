@@ -186,6 +186,9 @@ routes:
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | `/v1/chat/completions` | Chat completions (streaming and non-streaming) |
+| POST | `/v1/completions` | Legacy text completions — passthrough, no format conversion |
+| POST | `/v1/embeddings` | Embeddings — passthrough, no format conversion |
+| POST | `/v1/audio/transcriptions` | Audio transcription (multipart upload) — passthrough |
 | POST | `/v1/responses` | OpenAI Responses API (streaming and non-streaming) |
 | POST | `/v1/messages` | Anthropic Messages API for Anthropic SDK clients (streaming and non-streaming) |
 | POST | `/v1/messages/count_tokens` | Anthropic token counting endpoint |
@@ -219,6 +222,38 @@ msg = client.messages.create(
 `x-api-key: <auth_token>` is accepted anywhere `Authorization: Bearer <auth_token>`
 is accepted, so Anthropic clients authenticate the same way they would against
 api.anthropic.com.
+
+### Passthrough Endpoints (Embeddings / Legacy Completions / Audio)
+
+`/v1/embeddings`, `/v1/completions` and `/v1/audio/transcriptions` are
+forwarded to the model's upstream **without format conversion**: the request
+body is passed through verbatim (only the `model` alias is rewritten per
+route) and the upstream's response is returned as received.
+
+- Works for routes with `provider_type: openai` / `openai-compatible` and a
+  `base_url`; the endpoint path (`/v1/embeddings`, …) is appended to it.
+- A route with only a chat `url` (no `base_url`) cannot serve these
+  endpoints — a chat endpoint URL says nothing about where embeddings live.
+- anthropic/gemini/ollama routes have no OpenAI passthrough form; such a
+  request is answered **422** naming the limit, with failover to any
+  OpenAI-shaped upstream the model also has.
+
+```bash
+curl -s http://localhost:8080/v1/embeddings \
+  -H "Authorization: Bearer $LUMINA_TOKEN" \
+  -H "content-type: application/json" \
+  -d '{"model":"text-embedding-3-small","input":"hello"}'
+```
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="<lumina auth_token>")
+vector = client.embeddings.create(model="text-embedding-3-small", input="hello")
+
+audio = open("meeting.mp3", "rb")
+transcript = client.audio.transcriptions.create(model="whisper", file=audio)
+```
 
 ### Admin Endpoints
 

@@ -90,6 +90,11 @@ statistics:
 # 请求按 weight（权重，默认 1）在所有 enabled 的 upstream 之间加权随机分配。
 # 例如权重 3:1 表示大约 75% / 25% 的流量分布。
 # 临时摘除某个 upstream 用 enabled: false（weight 必须 >= 1，不能为 0）。
+#
+# 补充端点（透传，不做格式转换）：配置了 base_url 的 openai / openai-compatible
+# 路由自动可用 /v1/embeddings、/v1/completions、/v1/audio/transcriptions——
+# 端点路径直接拼接在 base_url 后。anthropic/gemini/ollama 路由收到这类请求
+# 会回 422（不支持透传）；只配了 url（无 base_url）的路由无法服务这些端点。
 routes:
   - model_name: "gpt-4o"
     provider_type: "openai"          # openai | ollama | anthropic | gemini | openai-compatible

@@ -4,6 +4,62 @@ use crate::config::{ProviderType, RouteConfig};
 use crate::types::ProxyError;
 
 // =============================================================================
+// Passthrough endpoints (ROADMAP §3.6)
+// =============================================================================
+
+/// The OpenAI-shaped passthrough endpoints: `/v1/embeddings`,
+/// `/v1/completions` (legacy SDKs) and `/v1/audio/transcriptions`.
+///
+/// They are forwarded per route without format conversion — the request body
+/// the client sent is what the upstream receives, so only providers that speak
+/// the OpenAI wire format can serve them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassthroughEndpoint {
+    Embeddings,
+    Completions,
+    AudioTranscriptions,
+}
+
+impl PassthroughEndpoint {
+    /// Path appended to a route's `base_url` for this endpoint.
+    pub fn path(self) -> &'static str {
+        match self {
+            PassthroughEndpoint::Embeddings => "/v1/embeddings",
+            PassthroughEndpoint::Completions => "/v1/completions",
+            PassthroughEndpoint::AudioTranscriptions => "/v1/audio/transcriptions",
+        }
+    }
+
+    /// Human-readable name for error messages and logs.
+    pub fn label(self) -> &'static str {
+        self.path()
+    }
+
+    /// Whether `provider` speaks the OpenAI wire format this endpoint
+    /// forwards. Passthrough does not convert formats, so anthropic/gemini/
+    /// ollama routes have no passthrough form — the caller must answer 422
+    /// naming the limit instead of sending the upstream a body it will
+    /// reject.
+    pub fn supports(self, provider: ProviderType) -> bool {
+        matches!(
+            provider,
+            ProviderType::OpenAi | ProviderType::OpenAiCompatible
+        )
+    }
+
+    /// Derive the upstream URL for this endpoint from the route's `base_url`.
+    ///
+    /// A route that only configures a chat `url` cannot serve passthrough
+    /// endpoints — a chat endpoint URL says nothing about where embeddings or
+    /// audio live on that host, so `None` (reported as a clear 422) instead of
+    /// guessing.
+    pub fn upstream_url(self, route: &RouteConfig) -> Option<String> {
+        let base_url = route.base_url.as_ref().filter(|b| !b.trim().is_empty())?;
+        Some(format!("{}{}", base_url.trim_end_matches('/'), self.path()))
+    }
+}
+
+// =============================================================================
 // Backend URL Construction
 // =============================================================================
 
@@ -174,6 +230,42 @@ mod tests {
             url,
             "https://g.example/v1beta/models/real-model:generateContent"
         );
+    }
+
+    #[test]
+    fn passthrough_urls_append_the_endpoint_path() {
+        let mut route = route(ProviderType::OpenAiCompatible, "https://api.example.com/");
+        assert_eq!(
+            PassthroughEndpoint::Embeddings.upstream_url(&route),
+            Some("https://api.example.com/v1/embeddings".to_string())
+        );
+        assert_eq!(
+            PassthroughEndpoint::Completions.upstream_url(&route),
+            Some("https://api.example.com/v1/completions".to_string())
+        );
+        assert_eq!(
+            PassthroughEndpoint::AudioTranscriptions.upstream_url(&route),
+            Some("https://api.example.com/v1/audio/transcriptions".to_string())
+        );
+
+        // A chat-only `url` carries no information about other endpoints.
+        route.base_url = None;
+        route.url = Some("https://api.example.com/chat/completions".to_string());
+        assert_eq!(PassthroughEndpoint::Embeddings.upstream_url(&route), None);
+    }
+
+    #[test]
+    fn passthrough_supports_only_openai_shaped_providers() {
+        for provider in [ProviderType::OpenAi, ProviderType::OpenAiCompatible] {
+            assert!(PassthroughEndpoint::Embeddings.supports(provider));
+        }
+        for provider in [
+            ProviderType::Anthropic,
+            ProviderType::Gemini,
+            ProviderType::Ollama,
+        ] {
+            assert!(!PassthroughEndpoint::Embeddings.supports(provider));
+        }
     }
 
     #[test]
