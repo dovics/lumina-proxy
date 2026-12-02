@@ -491,9 +491,11 @@ pub async fn fetch_upstream_model_info(
     client: &reqwest::Client,
     route: &RouteConfig,
     created: u64,
+    request_id: Option<&str>,
 ) -> OpenAIModel {
     if let Some(models_url) = build_models_url(route) {
-        let request = crate::proxy::auth_headers::apply_auth(client.get(&models_url), route);
+        let request =
+            crate::proxy::auth_headers::apply_auth(client.get(&models_url), route, request_id);
         match request
             .timeout(std::time::Duration::from_secs(5))
             .send()
@@ -567,6 +569,7 @@ pub fn instrument_native_responses_sse<S>(
     provider: String,
     upstream: String,
     prompt_tokens: u32,
+    request_id: Option<String>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>>
 where
     S: futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
@@ -584,6 +587,7 @@ where
         provider,
         upstream,
         prompt_tokens,
+        request_id,
         state_holder,
         start,
         false,
@@ -600,6 +604,7 @@ where
             provider,
             upstream,
             prompt_tokens,
+            request_id,
             state,
             start,
             finished,
@@ -667,6 +672,7 @@ where
                             provider,
                             upstream,
                             prompt_tokens,
+                            request_id,
                             state,
                             start,
                             false,
@@ -683,6 +689,7 @@ where
                         counter.total() as u32,
                         start.elapsed().as_millis() as u64,
                         "error",
+                        request_id.as_deref(),
                     )
                     .await;
                     Some((
@@ -696,6 +703,7 @@ where
                             provider,
                             upstream,
                             prompt_tokens,
+                            request_id,
                             state,
                             start,
                             true,
@@ -714,6 +722,7 @@ where
                         completion,
                         start.elapsed().as_millis() as u64,
                         "success",
+                        request_id.as_deref(),
                     )
                     .await;
                     None
@@ -734,6 +743,7 @@ async fn record_native_metric(
     completion_tokens: u32,
     duration_ms: u64,
     status: &str,
+    request_id: Option<&str>,
 ) {
     let writer = state.stats_writer.load();
     let Some(writer) = writer.as_ref() else {
@@ -743,6 +753,7 @@ async fn record_native_metric(
         model: model.to_string(),
         provider: provider.to_string(),
         upstream: upstream.to_string(),
+        request_id: request_id.map(|s| s.to_string()),
         prompt_tokens: prompt_tokens as u64,
         completion_tokens: completion_tokens as u64,
         duration_ms,

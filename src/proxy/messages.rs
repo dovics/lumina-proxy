@@ -10,6 +10,7 @@
 
 use super::failover::AttemptFailure;
 use super::non_streaming::handle_non_streaming;
+use super::request_id::{self, RequestId};
 use super::state::ProxyState;
 use super::streaming::handle_streaming;
 use crate::convert::{
@@ -21,7 +22,7 @@ use crate::types::*;
 use axum::{
     Json,
     body::Body,
-    extract::State,
+    extract::{Extension, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -67,7 +68,15 @@ fn map_status_to_error_type(status: StatusCode) -> &'static str {
 // =============================================================================
 
 /// Axum handler for POST /v1/messages (Anthropic Messages API)
-pub async fn messages_handler(State(state): State<Arc<ProxyState>>, bytes: Bytes) -> Response {
+pub async fn messages_handler(
+    State(state): State<Arc<ProxyState>>,
+    request_id_ext: Option<Extension<RequestId>>,
+    bytes: Bytes,
+) -> Response {
+    let request_id = request_id::or_generate(request_id_ext);
+    let request_id = request_id.as_str();
+    tracing::info!(request_id = %request_id, "Inbound Anthropic Messages request");
+
     if bytes.len() > 100 * 1024 * 1024 {
         return anthropic_error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -157,7 +166,7 @@ pub async fn messages_handler(State(state): State<Arc<ProxyState>>, bytes: Bytes
 
     if is_streaming {
         let prompt_tokens = count_prompt_tokens(&chat_req) as u32;
-        match handle_streaming(&state, chat_req, &model).await {
+        match handle_streaming(&state, chat_req, &model, Some(request_id)).await {
             Ok(response) => {
                 let (parts, body) = response.into_parts();
                 let message_id = format!(
@@ -177,12 +186,10 @@ pub async fn messages_handler(State(state): State<Arc<ProxyState>>, bytes: Bytes
                 let mut response = Response::new(Body::from_stream(stream));
                 *response.status_mut() = parts.status;
                 *response.headers_mut() = parts.headers;
-                response.headers_mut().insert(
-                    "x-request-id",
-                    format!("req_{}", std::process::id())
-                        .parse()
-                        .expect("static request id is a valid header value"),
-                );
+                // The request-id middleware echoes the header on every
+                // response; nothing to add here — the old hardcoded
+                // `req_{pid}` (one ID per process, useless for correlating
+                // anything) is gone.
                 response
             }
             Err(failure) => {
@@ -199,7 +206,7 @@ pub async fn messages_handler(State(state): State<Arc<ProxyState>>, bytes: Bytes
             }
         }
     } else {
-        match handle_non_streaming(&state, chat_req, &model).await {
+        match handle_non_streaming(&state, chat_req, &model, Some(request_id)).await {
             Ok(chat_resp) => {
                 let mut resp = convert_chat_to_anthropic_messages(&chat_resp);
                 resp.model = model;

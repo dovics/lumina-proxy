@@ -560,8 +560,7 @@ statistics:
 "#
         );
 
-        let path = std::env::temp_dir()
-            .join(format!("lumina-e2e-{}.yaml", unique_suffix()));
+        let path = std::env::temp_dir().join(format!("lumina-e2e-{}.yaml", unique_suffix()));
         std::fs::write(&path, &yaml).unwrap();
 
         let config = lumina::config::Config::load_and_validate(path.to_str().unwrap())
@@ -606,8 +605,7 @@ statistics:
     /// Write `yaml` to a temp file, assemble the real state and router, and
     /// serve them on an ephemeral port. Shared by every constructor below.
     async fn spawn_from_yaml(prefix: &str, yaml: &str) -> Self {
-        let path = std::env::temp_dir()
-            .join(format!("{prefix}-{}.yaml", unique_suffix()));
+        let path = std::env::temp_dir().join(format!("{prefix}-{}.yaml", unique_suffix()));
         std::fs::write(&path, yaml).unwrap();
 
         let config = lumina::config::Config::load_and_validate(path.to_str().unwrap())
@@ -664,8 +662,7 @@ statistics:
 "#
         );
 
-        let path = std::env::temp_dir()
-            .join(format!("lumina-auth-{}.yaml", unique_suffix()));
+        let path = std::env::temp_dir().join(format!("lumina-auth-{}.yaml", unique_suffix()));
         std::fs::write(&path, &yaml).unwrap();
 
         let config = lumina::config::Config::load_and_validate(path.to_str().unwrap())

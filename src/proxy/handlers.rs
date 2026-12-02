@@ -1,6 +1,7 @@
 //! HTTP handlers for proxy endpoints
 
 use super::non_streaming::handle_non_streaming;
+use super::request_id::{self, RequestId};
 use super::responses_convert::{convert_chat_sse_to_responses_sse, fetch_upstream_model_info};
 use super::state::ProxyState;
 use super::streaming::handle_streaming;
@@ -13,7 +14,7 @@ use crate::types::*;
 use axum::{
     Json,
     body::Body,
-    extract::State,
+    extract::{Extension, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -30,8 +31,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// Main Axum handler for POST /v1/chat/completions
 pub async fn proxy_handler(
     State(state): State<Arc<ProxyState>>,
+    request_id_ext: Option<Extension<RequestId>>,
     bytes: Bytes,
 ) -> impl IntoResponse {
+    let request_id = request_id::or_generate(request_id_ext);
+    let request_id = request_id.as_str();
+    tracing::info!(request_id = %request_id, "Inbound chat completions request");
+
     if bytes.len() > 100 * 1024 * 1024 {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -106,13 +112,13 @@ pub async fn proxy_handler(
 
     let mut response = if is_streaming {
         // Both paths fail over across the model's other upstreams themselves.
-        match handle_streaming(&state, req, &model).await {
+        match handle_streaming(&state, req, &model, Some(request_id)).await {
             Ok(response) => response.into_response(),
             Err(failure) => super::failover::failure_response(failure).into_response(),
         }
     } else {
         // Non-streaming fails over across the model's other upstreams itself.
-        match handle_non_streaming(&state, req, &model).await {
+        match handle_non_streaming(&state, req, &model, Some(request_id)).await {
             Ok(response) => (StatusCode::OK, Json(response)).into_response(),
             Err(failure) => super::failover::failure_response(failure).into_response(),
         }
@@ -137,8 +143,13 @@ pub async fn proxy_handler(
 /// Axum handler for POST /v1/responses - OpenAI Responses API endpoint
 pub async fn responses_handler(
     State(state): State<Arc<ProxyState>>,
+    request_id_ext: Option<Extension<RequestId>>,
     bytes: Bytes,
 ) -> impl IntoResponse {
+    let request_id = request_id::or_generate(request_id_ext);
+    let request_id = request_id.as_str();
+    tracing::info!(request_id = %request_id, "Inbound Responses API request");
+
     if bytes.len() > 100 * 1024 * 1024 {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -266,8 +277,11 @@ pub async fn responses_handler(
             body_str.to_string()
         };
 
-        let request_builder =
-            crate::proxy::auth_headers::apply_auth(state.client.post(&backend_url), route);
+        let request_builder = crate::proxy::auth_headers::apply_auth(
+            state.client.post(&backend_url),
+            route,
+            Some(request_id),
+        );
         let request_builder = request_builder.header("Content-Type", "application/json");
 
         // Estimates for statistics: the native passthrough branch used to record
@@ -282,6 +296,7 @@ pub async fn responses_handler(
         let provider_label = format!("{:?}", route.provider_type).to_lowercase();
         let upstream_label = route.upstream_label().to_string();
         let stats_model = model.clone();
+        let stats_request_id = request_id.to_string();
 
         if is_streaming {
             let response = request_builder.body(request_body.into_bytes()).send().await;
@@ -309,6 +324,7 @@ pub async fn responses_handler(
                         provider_label,
                         upstream_label,
                         prompt_tokens,
+                        Some(stats_request_id),
                     );
 
                     (headers, Body::from_stream(instrumented)).into_response()
@@ -356,6 +372,7 @@ pub async fn responses_handler(
                                     model: stats_model.clone(),
                                     provider: provider_label.clone(),
                                     upstream: upstream_label.clone(),
+                                    request_id: Some(stats_request_id.clone()),
                                     prompt_tokens: prompt_tokens as u64,
                                     completion_tokens: completion_tokens as u64,
                                     duration_ms,
@@ -417,7 +434,7 @@ pub async fn responses_handler(
         if is_streaming {
             tracing::debug!("Calling handle_streaming for Responses API");
             // The streaming layer picks its own upstream so it can fail over.
-            match handle_streaming(&state, chat_req.clone(), &model).await {
+            match handle_streaming(&state, chat_req.clone(), &model, Some(request_id)).await {
                 Ok(response) => {
                     let (parts, body) = response.into_parts();
 
@@ -453,7 +470,7 @@ pub async fn responses_handler(
                 }
             }
         } else {
-            match handle_non_streaming(&state, chat_req, &model).await {
+            match handle_non_streaming(&state, chat_req, &model, Some(request_id)).await {
                 Ok(chat_resp) => {
                     let created_at = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -479,7 +496,11 @@ pub async fn responses_handler(
 // =============================================================================
 
 /// Axum handler for GET /v1/models - returns list of all enabled models
-pub async fn models_handler(State(state): State<Arc<ProxyState>>) -> impl IntoResponse {
+pub async fn models_handler(
+    State(state): State<Arc<ProxyState>>,
+    request_id_ext: Option<Extension<RequestId>>,
+) -> impl IntoResponse {
+    let request_id = request_id::or_generate(request_id_ext);
     // Serve from cache when fresh: listing models probes every upstream, and
     // clients poll this endpoint far more often than the list changes.
     {
@@ -510,7 +531,8 @@ pub async fn models_handler(State(state): State<Arc<ProxyState>>) -> impl IntoRe
     // end to end, which is what makes this endpoint slow in the first place.
     let probes = unique_routes.iter().map(|route| {
         let client = state.client.clone();
-        async move { fetch_upstream_model_info(&client, route, created).await }
+        let request_id = request_id.as_str();
+        async move { fetch_upstream_model_info(&client, route, created, Some(request_id)).await }
     });
     let data = futures_util::future::join_all(probes).await;
 

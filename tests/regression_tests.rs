@@ -19,7 +19,10 @@ mod common;
 /// flush, assert the file exists and holds the aggregated row.
 #[tokio::test]
 async fn aggregation_task_actually_writes_the_stats_file() {
-    let path = std::env::temp_dir().join(format!("lumina-stats-regression-{}.jsonl", common::unique_suffix()));
+    let path = std::env::temp_dir().join(format!(
+        "lumina-stats-regression-{}.jsonl",
+        common::unique_suffix()
+    ));
     let _ = std::fs::remove_file(&path);
 
     let config = lumina::config::StatisticsConfig {
@@ -67,6 +70,7 @@ async fn aggregation_task_actually_writes_the_stats_file() {
             model: "m".to_string(),
             provider: "openai".to_string(),
             upstream: "http://up".to_string(),
+            request_id: Some("req-42".to_string()),
             prompt_tokens: 11,
             completion_tokens: 4,
             duration_ms: 120,
@@ -107,7 +111,10 @@ async fn aggregation_task_actually_writes_the_stats_file() {
 /// Statistics disabled must not create a task or a file (no surprise I/O).
 #[tokio::test]
 async fn disabled_statistics_writes_nothing() {
-    let path = std::env::temp_dir().join(format!("lumina-stats-disabled-{}.jsonl", common::unique_suffix()));
+    let path = std::env::temp_dir().join(format!(
+        "lumina-stats-disabled-{}.jsonl",
+        common::unique_suffix()
+    ));
     let _ = std::fs::remove_file(&path);
 
     let config = lumina::config::StatisticsConfig {
@@ -124,6 +131,7 @@ async fn disabled_statistics_writes_nothing() {
             model: "m".to_string(),
             provider: "openai".to_string(),
             upstream: "u".to_string(),
+            request_id: None,
             prompt_tokens: 1,
             completion_tokens: 1,
             duration_ms: 1,

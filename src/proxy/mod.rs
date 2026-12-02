@@ -9,6 +9,7 @@
 //! - `responses_convert`: Responses API conversion utilities
 //! - `failover`: upstream retry/failover across weighted candidates
 //! - `models_cache`: short-lived cache for the `/v1/models` payload
+//! - `request_id`: per-request ID propagation (ROADMAP §4.3)
 //! - `messages`: inbound Anthropic Messages API endpoints
 //! - `passthrough`: OpenAI-shaped passthrough endpoints (embeddings,
 //!   completions, audio transcriptions)
@@ -22,6 +23,7 @@ pub mod messages;
 pub mod models_cache;
 pub mod non_streaming;
 pub mod passthrough;
+pub mod request_id;
 pub mod responses_convert;
 pub mod state;
 pub mod streaming;
@@ -38,6 +40,7 @@ pub use messages::{count_tokens_handler, messages_handler};
 pub use models_cache::{CacheEntry, DEFAULT_TTL};
 pub use non_streaming::handle_non_streaming;
 pub use passthrough::{audio_transcriptions_handler, completions_handler, embeddings_handler};
+pub use request_id::{RequestId, request_id_middleware};
 pub use state::ProxyState;
 pub use streaming::handle_streaming;
 pub use tools::aggregate_tool_calls;
