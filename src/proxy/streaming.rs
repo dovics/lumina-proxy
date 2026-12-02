@@ -45,6 +45,7 @@ pub async fn handle_streaming(
     state: &ProxyState,
     req: OpenAIChatRequest,
     model: &str,
+    request_id: Option<&str>,
 ) -> AttemptResult<axum::response::Response<Body>> {
     let config = state.config.load();
     let route_list = crate::proxy::failover::candidates(&config, model);
@@ -60,7 +61,7 @@ pub async fn handle_streaming(
         async move {
             let backend_url = crate::proxy::url::build_backend_url(&route, model, true)
                 .map_err(|e| AttemptFailure::Transport(e.to_string()))?;
-            attempt_streaming(state, req, &route, backend_url).await
+            attempt_streaming(state, req, &route, backend_url, request_id).await
         }
     })
     .await
@@ -72,6 +73,7 @@ async fn attempt_streaming(
     req: OpenAIChatRequest,
     route: &RouteConfig,
     backend_url: String,
+    request_id: Option<&str>,
 ) -> AttemptResult<axum::response::Response<Body>> {
     let model = req.model.clone();
     let start_time = std::time::Instant::now();
@@ -142,8 +144,11 @@ async fn attempt_streaming(
         );
     }
 
-    let request_builder =
-        crate::proxy::auth_headers::apply_auth(state.client.post(backend_url.clone()), route);
+    let request_builder = crate::proxy::auth_headers::apply_auth(
+        state.client.post(backend_url.clone()),
+        route,
+        request_id,
+    );
     let request_builder = request_builder.header("Content-Type", "application/json");
     let request_builder = request_builder.header("Accept", "text/event-stream");
 
@@ -237,6 +242,9 @@ async fn attempt_streaming(
 
     let prompt_tokens_stream = prompt_tokens;
     let include_usage = include_usage_requested;
+    // Owned copy: the stream closures must outlive this function's borrow of
+    // the caller's `&str`.
+    let request_id_owned: Option<String> = request_id.map(|s| s.to_string());
     // openai-compatible upstreams forward their real usage in the finish chunk.
     // Synthesising our own afterwards would *overwrite* that truth with a local
     // tokenizer estimate, so only fill the gap when the upstream stayed silent.
@@ -643,6 +651,7 @@ async fn attempt_streaming(
     let provider_type_clone = provider_type;
     let upstream_label_clone = route.upstream_label().to_string();
     let token_counter_clone = token_counter.clone();
+    let request_id_in_stream = request_id_owned.clone();
 
     let final_stream = futures_util::stream::unfold(
         (
@@ -672,6 +681,7 @@ async fn attempt_streaming(
             chunk_count,
         )| {
             let upstream_usage_seen = upstream_usage_seen.clone();
+            let request_id_for_stats = request_id_in_stream.clone();
             async move {
                 if done {
                     return None;
@@ -750,6 +760,7 @@ async fn attempt_streaming(
                                     model: model.clone(),
                                     provider: format!("{:?}", provider_type).to_lowercase(),
                                     upstream: upstream_label.clone(),
+                                    request_id: request_id_for_stats.clone(),
                                     prompt_tokens: prompt_tokens as u64,
                                     completion_tokens: completion_tokens as u64,
                                     duration_ms,
@@ -788,6 +799,7 @@ async fn attempt_streaming(
                             total_tokens = %total_tokens,
                             duration_ms = %duration_ms,
                             chunks = %chunk_count,
+                            request_id = %request_id_for_stats.as_deref().unwrap_or("-"),
                             "Completed streaming request"
                         );
 
@@ -805,6 +817,7 @@ async fn attempt_streaming(
                                 model: model.clone(),
                                 provider: format!("{:?}", provider_type).to_lowercase(),
                                 upstream: upstream_label.clone(),
+                                request_id: request_id_for_stats.clone(),
                                 prompt_tokens: prompt_tokens as u64,
                                 completion_tokens: completion_tokens as u64,
                                 duration_ms,

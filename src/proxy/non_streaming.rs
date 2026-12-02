@@ -21,6 +21,7 @@ pub async fn handle_non_streaming(
     state: &ProxyState,
     req: OpenAIChatRequest,
     model: &str,
+    request_id: Option<&str>,
 ) -> AttemptResult<OpenAIChatResponse> {
     let config = state.config.load();
     let route_list = crate::proxy::failover::candidates(&config, model);
@@ -36,7 +37,7 @@ pub async fn handle_non_streaming(
         async move {
             let backend_url = crate::proxy::url::build_backend_url(&route, model, false)
                 .map_err(|e| AttemptFailure::Transport(e.to_string()))?;
-            attempt_non_streaming(state, req, &route, backend_url).await
+            attempt_non_streaming(state, req, &route, backend_url, request_id).await
         }
     })
     .await
@@ -48,6 +49,7 @@ async fn attempt_non_streaming(
     req: OpenAIChatRequest,
     route: &RouteConfig,
     backend_url: String,
+    request_id: Option<&str>,
 ) -> AttemptResult<OpenAIChatResponse> {
     let model = req.model.clone();
     let start_time = std::time::Instant::now();
@@ -58,8 +60,11 @@ async fn attempt_non_streaming(
 
     let prompt_tokens = count_prompt_tokens(&outgoing_req);
 
-    let request_builder =
-        crate::proxy::auth_headers::apply_auth(state.client.post(backend_url.clone()), route);
+    let request_builder = crate::proxy::auth_headers::apply_auth(
+        state.client.post(backend_url.clone()),
+        route,
+        request_id,
+    );
     let request_builder = request_builder.header("Content-Type", "application/json");
 
     let body = match route.provider_type {
@@ -234,6 +239,7 @@ async fn attempt_non_streaming(
             model: model.clone(),
             provider: format!("{:?}", route.provider_type).to_lowercase(),
             upstream: route.upstream_label().to_string(),
+            request_id: request_id.map(|s| s.to_string()),
             prompt_tokens: prompt_tokens as u64,
             completion_tokens: completion_tokens as u64,
             duration_ms,
@@ -253,6 +259,7 @@ async fn attempt_non_streaming(
         completion_tokens = %completion_tokens,
         total_tokens = %total_tokens,
         duration_ms = %duration_ms,
+        request_id = %request_id.unwrap_or("-"),
         "Completed non-streaming request"
     );
 

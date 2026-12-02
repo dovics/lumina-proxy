@@ -28,7 +28,7 @@ use crate::stats::RequestMetrics;
 use axum::{
     Json,
     body::Body,
-    extract::State,
+    extract::{Extension, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -49,6 +49,7 @@ use std::time::Instant;
 /// upstream reports no usage of its own.
 async fn handle_json_passthrough(
     state: &ProxyState,
+    request_id: Option<&str>,
     body: &[u8],
     endpoint: PassthroughEndpoint,
     count_prompt: impl Fn(&serde_json::Value) -> u64,
@@ -113,7 +114,16 @@ async fn handle_json_passthrough(
 
             let upstream_model = route.upstream_model().to_string();
             let body = rewrite_model(&body, &upstream_model)?;
-            attempt_json_passthrough(state, body, endpoint, &route, &backend_url, prompt_hint).await
+            attempt_json_passthrough(
+                state,
+                body,
+                endpoint,
+                &route,
+                &backend_url,
+                prompt_hint,
+                request_id,
+            )
+            .await
         }
     })
     .await;
@@ -150,12 +160,13 @@ async fn attempt_json_passthrough(
     route: &RouteConfig,
     backend_url: &str,
     prompt_hint: u64,
+    request_id: Option<&str>,
 ) -> AttemptResult<Response> {
     let start = Instant::now();
     let provider = format!("{:?}", route.provider_type).to_lowercase();
     let upstream = route.upstream_label().to_string();
 
-    let request_builder = apply_auth(state.client.post(backend_url), route)
+    let request_builder = apply_auth(state.client.post(backend_url), route, request_id)
         .header("Content-Type", "application/json");
 
     let response = request_builder
@@ -215,6 +226,7 @@ async fn attempt_json_passthrough(
         usage.0,
         usage.1,
         duration_ms,
+        request_id,
     )
     .await;
 
@@ -237,6 +249,7 @@ async fn attempt_json_passthrough(
 
 /// Record one metric for a passthrough request, mirroring what the chat paths
 /// write. A no-op when statistics are disabled.
+#[allow(clippy::too_many_arguments)]
 async fn write_passthrough_metric(
     state: &ProxyState,
     model: &str,
@@ -245,6 +258,7 @@ async fn write_passthrough_metric(
     prompt_tokens: u64,
     completion_tokens: u64,
     duration_ms: u64,
+    request_id: Option<&str>,
 ) {
     let writer = state.stats_writer.load();
     let Some(writer) = writer.as_ref() else {
@@ -254,6 +268,7 @@ async fn write_passthrough_metric(
         model: model.to_string(),
         provider: provider.to_string(),
         upstream: upstream.to_string(),
+        request_id: request_id.map(|s| s.to_string()),
         prompt_tokens,
         completion_tokens,
         duration_ms,
@@ -271,9 +286,15 @@ async fn write_passthrough_metric(
 // =============================================================================
 
 /// Axum handler for POST /v1/embeddings — RAG/tooling workhorse, pure passthrough.
-pub async fn embeddings_handler(State(state): State<Arc<ProxyState>>, bytes: Bytes) -> Response {
+pub async fn embeddings_handler(
+    State(state): State<Arc<ProxyState>>,
+    request_id_ext: Option<Extension<crate::proxy::request_id::RequestId>>,
+    bytes: Bytes,
+) -> Response {
+    let request_id = crate::proxy::request_id::or_generate(request_id_ext);
     handle_json_passthrough(
         &state,
+        Some(&request_id),
         &bytes,
         PassthroughEndpoint::Embeddings,
         count_json_prompt,
@@ -282,9 +303,15 @@ pub async fn embeddings_handler(State(state): State<Arc<ProxyState>>, bytes: Byt
 }
 
 /// Axum handler for POST /v1/completions — legacy SDK compatibility, pure passthrough.
-pub async fn completions_handler(State(state): State<Arc<ProxyState>>, bytes: Bytes) -> Response {
+pub async fn completions_handler(
+    State(state): State<Arc<ProxyState>>,
+    request_id_ext: Option<Extension<crate::proxy::request_id::RequestId>>,
+    bytes: Bytes,
+) -> Response {
+    let request_id = crate::proxy::request_id::or_generate(request_id_ext);
     handle_json_passthrough(
         &state,
+        Some(&request_id),
         &bytes,
         PassthroughEndpoint::Completions,
         count_json_prompt,
@@ -341,9 +368,11 @@ const MULTIPART_SCAN_LIMIT: usize = 64 * 1024 * 1024;
 /// received.
 pub async fn audio_transcriptions_handler(
     State(state): State<Arc<ProxyState>>,
+    request_id_ext: Option<Extension<crate::proxy::request_id::RequestId>>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    let request_id = crate::proxy::request_id::or_generate(request_id_ext);
     let content_type = headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
@@ -402,6 +431,7 @@ pub async fn audio_transcriptions_handler(
         let bytes = bytes.clone();
         let model = model.clone();
         let content_type = content_type.clone();
+        let request_id = request_id.clone();
         async move {
             if !PassthroughEndpoint::AudioTranscriptions.supports(route.provider_type) {
                 return Err(AttemptFailure::Rejected(format!(
@@ -417,8 +447,16 @@ pub async fn audio_transcriptions_handler(
                 )));
             };
 
-            attempt_audio_passthrough(state_ref, bytes, &route, &backend_url, &content_type, &model)
-                .await
+            attempt_audio_passthrough(
+                state_ref,
+                bytes,
+                &route,
+                &backend_url,
+                &content_type,
+                &model,
+                Some(&request_id),
+            )
+            .await
         }
     })
     .await;
@@ -442,6 +480,7 @@ async fn attempt_audio_passthrough(
     backend_url: &str,
     content_type: &str,
     model: &str,
+    request_id: Option<&str>,
 ) -> AttemptResult<Response> {
     let start = Instant::now();
 
@@ -459,6 +498,7 @@ async fn attempt_audio_passthrough(
             .post(backend_url)
             .header("Content-Type", content_type),
         route,
+        request_id,
     );
 
     let response = request_builder
@@ -514,6 +554,7 @@ async fn attempt_audio_passthrough(
         prompt_tokens,
         completion_tokens,
         duration_ms,
+        request_id,
     )
     .await;
 

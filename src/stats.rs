@@ -43,6 +43,13 @@ pub struct RequestMetrics {
     /// Upstream label (base_url / url) - distinguishes weighted upstreams
     /// serving the same model
     pub upstream: String,
+    /// The request ID this request was served under, matching the
+    /// `x-request-id` response header and the `request_id` field in every
+    /// log line the request produced. Flushed as `last_request_id` on the
+    /// aggregate row; individual requests within one flush window are not
+    /// distinguishable in the aggregate, so the most recent one is what is
+    /// recorded.
+    pub request_id: Option<String>,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub duration_ms: u64,
@@ -75,6 +82,10 @@ pub struct AggregatedStats {
     /// token totals are still exact.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quantiles_sampled: bool,
+    /// Request ID of the most recent request in this row, so a stats line can
+    /// be joined with the log lines and upstream records of that request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_request_id: Option<String>,
 }
 
 /// Occupancy of the aggregation buffer, for tests and future metrics export.
@@ -102,6 +113,8 @@ struct Accumulator {
     tpot_count: u64,
     total_prompt: u64,
     total_completion: u64,
+    /// Request ID of the most recent request seen for this key.
+    last_request_id: Option<String>,
     durations: Reservoir,
 }
 
@@ -118,12 +131,14 @@ impl Accumulator {
             tpot_count: 0,
             total_prompt: 0,
             total_completion: 0,
+            last_request_id: None,
             durations: Reservoir::new(reservoir_capacity),
         }
     }
 
     fn add(&mut self, metric: &RequestMetrics) {
         self.request_count += 1;
+        self.last_request_id = metric.request_id.clone();
         match metric.status.as_str() {
             "success" => self.success_count += 1,
             "error" => self.error_count += 1,
@@ -188,6 +203,7 @@ impl Accumulator {
             total_prompt_tokens: self.total_prompt,
             total_completion_tokens: self.total_completion,
             quantiles_sampled: sampled,
+            last_request_id: self.last_request_id,
         }
     }
 }
@@ -528,6 +544,7 @@ mod tests {
             model: "m".to_string(),
             provider: "p".to_string(),
             upstream: "u".to_string(),
+            request_id: Some("req-test".to_string()),
             prompt_tokens: 1,
             completion_tokens: 2,
             duration_ms: duration,
@@ -595,6 +612,7 @@ mod tests {
         assert_eq!(agg.total_completion_tokens, 2_000);
         assert_eq!(agg.avg_duration_ms, 499.5);
         assert!(agg.quantiles_sampled, "quantiles came from a sample");
+        assert_eq!(agg.last_request_id.as_deref(), Some("req-test"));
     }
 
     #[test]
