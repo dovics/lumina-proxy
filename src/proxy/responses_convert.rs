@@ -764,6 +764,11 @@ async fn record_native_metric(
             None
         },
         status: status.to_string(),
+        http_status: match status {
+            "success" => Some(200),
+            _ => None,
+        },
+        attempt: 1,
     };
     if let Err(e) = writer.write_metric(metric).await {
         tracing::warn!(

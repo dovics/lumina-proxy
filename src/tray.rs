@@ -103,11 +103,15 @@ impl TrayManager {
         let shutdown_tx = self.shutdown_tx;
         let config = self.config;
         let config_path = self.config_path;
+        // The dashboard URL is baked once; a config-reload that changes the
+        // port needs a restart anyway (the listener never rebinds).
+        let dashboard_url = format!("http://{}/stats", server_addr);
 
         // Menu item IDs
         let exit_id = "exit";
         let reload_id = "reload_config";
         let open_config_id = "open_config";
+        let open_dashboard_id = "open_dashboard";
         let show_config_id = "show_config";
 
         event_loop.run(move |_event, _, control_flow| {
@@ -134,6 +138,9 @@ impl TrayManager {
                 } else if event.id == open_config_id {
                     // Open config file with default editor
                     Self::open_config_file(&config_path);
+                } else if event.id == open_dashboard_id {
+                    // Open the statistics dashboard in the default browser
+                    Self::open_url(&dashboard_url);
                 } else if event.id == show_config_id {
                     // Show current configuration summary
                     let cfg = config.load();
@@ -170,6 +177,8 @@ impl TrayManager {
                 ("en", "reload_config") => "Reload Configuration".to_string(),
                 ("zh", "open_config") => "打开配置文件".to_string(),
                 ("en", "open_config") => "Open Config File".to_string(),
+                ("zh", "open_dashboard") => "打开统计仪表盘".to_string(),
+                ("en", "open_dashboard") => "Open Dashboard".to_string(),
                 ("zh", "show_config") => "显示当前配置".to_string(),
                 ("en", "show_config") => "Show Current Config".to_string(),
                 ("zh", "exit") => "退出".to_string(),
@@ -196,6 +205,13 @@ impl TrayManager {
             None,
         );
 
+        let open_dashboard_item = MenuItem::with_id(
+            "open_dashboard",
+            t("open_dashboard", "Open Dashboard"),
+            true,
+            None,
+        );
+
         let show_config_item = MenuItem::with_id(
             "show_config",
             t("show_config", "Show Current Config"),
@@ -210,6 +226,7 @@ impl TrayManager {
             &status_item,
             &PredefinedMenuItem::separator(),
             &reload_item,
+            &open_dashboard_item,
             &open_config_item,
             &show_config_item,
             &PredefinedMenuItem::separator(),
@@ -239,17 +256,41 @@ impl TrayManager {
         }
     }
 
+    /// Platform-specific: Open a URL (or file path) with the system default
+    /// handler. Used for both the dashboard (a URL) and the config file (a
+    /// path) — every platform's opener accepts either.
+    #[cfg(windows)]
+    fn open_url(target: &str) {
+        let result = std::process::Command::new("cmd")
+            .args(["/C", "start", "", target])
+            .spawn();
+        if let Err(e) = result {
+            tracing::error!("Failed to open {}: {}", target, e);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_url(target: &str) {
+        let result = std::process::Command::new("open").arg(target).spawn();
+        if let Err(e) = result {
+            tracing::error!("Failed to open {}: {}", target, e);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_url(target: &str) {
+        let result = std::process::Command::new("xdg-open").arg(target).spawn();
+        if let Err(e) = result {
+            tracing::error!("Failed to open {}: {}", target, e);
+        }
+    }
+
     /// Platform-specific: Open config file with default editor
     #[cfg(windows)]
     fn open_config_file(path: &str) {
         let path = Path::new(path);
         if path.exists() {
-            let result = std::process::Command::new("cmd")
-                .args(["/C", "start", "", path.to_str().unwrap_or_default()])
-                .spawn();
-            if let Err(e) = result {
-                tracing::error!("Failed to open config file: {}", e);
-            }
+            Self::open_url(path.to_str().unwrap_or_default());
         } else {
             tracing::warn!("Config file not found: {}", path.display());
         }
@@ -259,10 +300,7 @@ impl TrayManager {
     fn open_config_file(path: &str) {
         let path = Path::new(path);
         if path.exists() {
-            let result = std::process::Command::new("open").arg(path).spawn();
-            if let Err(e) = result {
-                tracing::error!("Failed to open config file: {}", e);
-            }
+            Self::open_url(path.to_str().unwrap_or_default());
         } else {
             tracing::warn!("Config file not found: {}", path.display());
         }
@@ -272,10 +310,7 @@ impl TrayManager {
     fn open_config_file(path: &str) {
         let path = Path::new(path);
         if path.exists() {
-            let result = std::process::Command::new("xdg-open").arg(path).spawn();
-            if let Err(e) = result {
-                tracing::error!("Failed to open config file: {}", e);
-            }
+            Self::open_url(path.to_str().unwrap_or_default());
         } else {
             tracing::warn!("Config file not found: {}", path.display());
         }

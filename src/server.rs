@@ -19,9 +19,10 @@ use tower_http::cors::{Any, CorsLayer};
 use crate::auth::auth_middleware;
 use crate::config::Config;
 use crate::proxy::{
-    ProxyState, audio_transcriptions_handler, completions_handler, count_tokens_handler,
-    embeddings_handler, get_config_handler, messages_handler, models_handler, proxy_handler,
-    reload_config_handler, request_id_middleware, responses_handler,
+    ProxyState, admin_stats_handler, audio_transcriptions_handler, completions_handler,
+    count_tokens_handler, embeddings_handler, get_config_handler, healthz_handler,
+    messages_handler, models_handler, proxy_handler, reload_config_handler, request_id_middleware,
+    responses_handler, stats_dashboard_handler,
 };
 use crate::stats::StatsWriter;
 
@@ -80,6 +81,7 @@ pub async fn build_state(
         client,
         stats_writer: Arc::new(ArcSwap::from_pointee(stats_writer)),
         models_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        in_flight: crate::proxy::in_flight::InFlightGauge::new(),
     }))
 }
 
@@ -111,7 +113,18 @@ pub fn build_router(state: Arc<ProxyState>) -> Router {
         .route("/v1/models", get(models_handler))
         .route("/v1/admin/reload-config", post(reload_config_handler))
         .route("/v1/admin/config", get(get_config_handler))
-        .layer(body_limit);
+        .route("/v1/admin/stats", get(admin_stats_handler))
+        .route("/stats", get(stats_dashboard_handler))
+        .route("/healthz", get(healthz_handler))
+        .layer(body_limit)
+        // Layers apply in reverse: the gauge extension is added AFTER the
+        // in-flight middleware here, so it is available to that middleware
+        // (axum processes inner layers first). The admin handler reads the
+        // gauge from `ProxyState`, not from an extension.
+        .layer(axum::middleware::from_fn(
+            crate::proxy::in_flight::in_flight_middleware,
+        ))
+        .layer(axum::Extension(state.in_flight.clone()));
 
     if config.server.auth_token.is_some() {
         router = router.layer(axum::middleware::from_fn_with_state(

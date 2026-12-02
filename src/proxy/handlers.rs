@@ -383,6 +383,8 @@ pub async fn responses_handler(
                                         None
                                     },
                                     status: "success".to_string(),
+                                    http_status: Some(200),
+                                    attempt: 1,
                                 };
                                 if let Err(e) = writer.write_metric(metric).await {
                                     tracing::warn!(

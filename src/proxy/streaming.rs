@@ -767,6 +767,10 @@ async fn attempt_streaming(
                                     ttft_ms: None,
                                     tpot_ms: None,
                                     status: "error".to_string(),
+                                    // The stream never produced a usable frame,
+                                    // but the HTTP attempt itself succeeded.
+                                    http_status: Some(200),
+                                    attempt: 1,
                                 };
                                 if let Err(e) = stats_writer.write_metric(metric).await {
                                     tracing::warn!("Failed to write statistics: {}", e);
@@ -824,6 +828,8 @@ async fn attempt_streaming(
                                 ttft_ms,
                                 tpot_ms,
                                 status: "success".to_string(),
+                                http_status: Some(200),
+                                attempt: 1,
                             };
                             if let Err(e) = stats_writer.write_metric(metric).await {
                                 tracing::warn!("Failed to write statistics: {}", e);

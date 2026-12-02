@@ -20,4 +20,9 @@ pub struct ProxyState {
     /// fan out one upstream probe per configured model on every call. Cleared
     /// on config reload, since the model list itself comes from the config.
     pub models_cache: Arc<tokio::sync::Mutex<Option<crate::proxy::models_cache::CacheEntry>>>,
+    /// Requests currently inside the proxy — counted from the request
+    /// middleware until the response body is fully consumed, so long-lived
+    /// SSE streams stay counted for their whole life. Exposed by
+    /// `/v1/admin/stats` and the `/stats` dashboard.
+    pub in_flight: crate::proxy::in_flight::InFlightGauge,
 }

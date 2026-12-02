@@ -8,6 +8,27 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Statistics dashboard: `GET /stats` + `GET /v1/admin/stats` + `GET /healthz`
+  and an in-flight gauge.** Observing the proxy no longer means `curl` + `jq`
+  over `stats.jsonl`. `/v1/admin/stats` is the JSON aggregation API — since-
+  process-start rows per `model + provider + upstream` (request/success/error
+  counts, 4xx/5xx split, retries, token totals, duration p50/p95/p99, TTFT,
+  TPOT, last request ID), plus the in-flight request count and buffer
+  occupancy. `/stats` serves a zero-dependency dashboard (one self-contained
+  HTML file, vanilla JS, no CDN, `include_str!`d into the binary) that works
+  fully offline: it prompts once for the `auth_token`, keeps it in
+  `localStorage`, and fetches the JSON same-origin — the shell carries no data
+  and no secrets, auth stays on the data endpoint. The tray menu gains an
+  "Open Dashboard" item that opens the page in the default browser. `/healthz`
+  answers process liveness without auth, so a monitor can reach it before it
+  can authenticate. The in-flight gauge counts a request from middleware entry
+  until its response **body** finishes — a streaming chat completion that
+  holds the connection for minutes after the handler returns still counts as
+  in-flight; stats/dashboard requests are excluded so the reported number
+  never includes the reading of it. Failed upstream attempts (failover
+  retries, 5xx responses) are recorded as their own attempt-level metrics, so
+  the dashboard can show upstream error rates and failover frequency that the
+  success path never sees. (ROADMAP §4.1)
 - **Passthrough endpoints: `/v1/embeddings`, `/v1/completions`,
   `/v1/audio/transcriptions`.** RAG pipelines, legacy SDKs and voice tooling
   no longer have to leave the proxy. Requests are forwarded to the model's

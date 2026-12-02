@@ -21,6 +21,14 @@ pub async fn auth_middleware(
         return Ok(next.run(req).await);
     }
 
+    // The dashboard shell carries no data — it is a static HTML file that
+    // the browser fetches before it can prompt for the token. Only the
+    // data endpoint behind it (`/v1/admin/stats`) needs the token.
+    // `/healthz` likewise discloses nothing but "the process is up".
+    if matches!(req.uri().path(), "/stats" | "/healthz") {
+        return Ok(next.run(req).await);
+    }
+
     // If no auth token is configured, allow all requests
     let config = state.config.load();
     let Some(expected_token) = &config.server.auth_token else {
