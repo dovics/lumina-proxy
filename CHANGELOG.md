@@ -8,6 +8,25 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Anthropic inbound: thinking, `top_k`, `metadata`, named `tool_choice` and
+  `cache_control` are honoured instead of ignored.** A Claude Code conversation
+  (the documented primary client of `POST /v1/messages`) leaned on all of
+  these, and every one of them vanished at the door. The top-level `thinking`
+  config and per-message `thinking` blocks now map to `reasoning_effort`, so a
+  routed reasoning-capable upstream actually thinks; `top_k` maps to Anthropic
+  `top_k` and Gemini `topK`; `metadata` passes through to Anthropic upstreams;
+  `tool_choice` maps in both directions (`any` ↔ `required`, named tool to
+  named tool, `none` reported as dropped where the upstream has no
+  equivalent). Block-form system prompts keep their raw shape so
+  `cache_control` annotations survive to same-provider upstreams, and OpenAI
+  → Anthropic requests now translate tool turns (`tool_calls` → `tool_use`,
+  `tool` messages → `tool_result`): a multi-turn tool conversation sent to an
+  Anthropic upstream used to lose every tool call and continue as if none had
+  ever run. Streaming Anthropic upstreams are parsed in their real event
+  shape (`id`/`model` live on `message_start` only — every other frame used to
+  fail parsing and be silently discarded), and `thinking_delta` frames are
+  counted as output tokens and forwarded to Anthropic clients as thinking
+  blocks; OpenAI-side clients see them as `delta.reasoning`.
 - **Vision: images are forwarded instead of silently dropped.**
   `MessageContent` keeps the structured content parts of an array-form message
   instead of flattening them to their text, and each provider gets the image in

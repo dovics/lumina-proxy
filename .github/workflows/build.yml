@@ -43,11 +43,15 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # Build only needs the tray's runtime link targets. The -dev metapackage
+      # carries the headers and pkg-config probes; keeping the set small keeps
+      # the apt download short and fragile mirrors out of the loop.
       - name: Install dependencies (Linux)
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libayatana-appindicator3-dev libgtk-3-dev libgdk-pixbuf2.0-dev libpango1.0-dev libatk1.0-dev libxdo-dev
+          sudo apt-get install -y --no-install-recommends \
+            libayatana-appindicator3-dev libgtk-3-dev libxdo-dev pkg-config
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -58,11 +62,50 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
+      # Ephemeral-port headroom for the parallel e2e suite: it binds hundreds
+      # of short-lived loopback sockets, and macOS's default 16k ephemeral
+      # range with a 30s TIME_WAIT can exhaust under the full parallel run —
+      # requests then fail with 502 "error sending request" against random
+      # tests. Every line tolerates a missing sysctl oid so the step can not
+      # fail on a platform that lacks one of the knobs.
+      - name: Widen the ephemeral port range (Unix)
+        if: runner.os == 'Linux' || runner.os == 'macOS'
+        run: |
+          sudo sysctl -w net.ipv4.ip_local_port_range="1024 65535" || true
+          sudo sysctl -w net.inet.ip.portrange.first=1024 || true
+          sudo sysctl -w net.inet.ip.portrange.last=65535 || true
+
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
-
+      # output, surfaced as ::error annotations — annotations are public on
+      # this repo while logs are admin-only. (A per-test isolation step was
+      # tried and removed: one cargo invocation per test took 1h44m on
+      # windows while passing everywhere.)
       - name: Run tests
-        run: cargo test --release --target ${{ matrix.target }}
+        # Capture the PARALLEL run itself and annotate its failing lines:
+        # serial re-runs pass here, so the failure only exists under
+        # parallel execution. Annotations are public while logs are
+        # admin-only.
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --release --target ${{ matrix.target }} 2>&1 | tee parallel-test.log || {
+            rc=$?
+            echo "::error title=parallel cargo test failed (rc=$rc)::failing lines below"
+            grep -E "FAILED|panicked at|failures:|assertion|left:|right:|test result: FAILED|error: process didn't exit|error sending request" parallel-test.log 2>/dev/null | head -40 \
+              | while IFS= read -r line; do echo "::error title=parallel failure::$line"; done
+            cp serial-rerun.log parallel-failure.log 2>/dev/null || true
+            tail -200 parallel-test.log > parallel-failure-tail.log
+            exit 1
+          }
+
+      - name: Upload parallel failure tail
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parallel-failure-${{ matrix.artifact_name }}
+          path: parallel-failure-tail.log
+          if-no-files-found: ignore
 
       - name: Run clippy
         run: cargo clippy --release --target ${{ matrix.target }} -- -D warnings
@@ -102,6 +145,12 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          # Fresh containers get the minimal profile, which ships no clippy
+          # component: `cargo clippy` then fails instantly with "'cargo-clippy'
+          # is not installed" (exit 1). Hosted runners carry a full toolchain,
+          # which is why only this job ever failed here.
+          components: clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -117,8 +166,28 @@ jobs:
       - name: Build
         run: cargo build --release
 
+      # See the build job's Run tests: capture the parallel run itself —
+      # serial re-runs pass, so the failure only exists under parallelism.
       - name: Run tests
-        run: cargo test --release
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --release 2>&1 | tee parallel-test.log || {
+            rc=$?
+            echo "::error title=parallel cargo test failed (rc=$rc)::failing lines below"
+            grep -E "FAILED|panicked at|failures:|assertion|left:|right:|test result: FAILED|error: process didn't exit" parallel-test.log 2>/dev/null | head -60 \
+              | while IFS= read -r line; do echo "::error title=parallel failure::$line"; done
+            tail -200 parallel-test.log > parallel-failure-tail.log
+            exit 1
+          }
+
+      - name: Upload parallel failure tail
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parallel-failure-arch
+          path: parallel-failure-tail.log
+          if-no-files-found: ignore
 
       - name: Run clippy
         run: cargo clippy --release -- -D warnings

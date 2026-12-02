@@ -42,11 +42,15 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # Build only needs the tray's runtime link targets. The -dev metapackage
+      # carries the headers and pkg-config probes; keeping the set small keeps
+      # the apt download short and fragile mirrors out of the loop.
       - name: Install dependencies (Linux)
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libayatana-appindicator3-dev libgtk-3-dev libgdk-pixbuf2.0-dev libpango1.0-dev libatk1.0-dev libxdo-dev
+          sudo apt-get install -y --no-install-recommends \
+            libayatana-appindicator3-dev libgtk-3-dev libxdo-dev pkg-config
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -56,6 +60,16 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+
+      # See build.yml: the parallel e2e suite can exhaust macOS's default 16k
+      # ephemeral range under TIME_WAIT accumulation. Every line tolerates a
+      # missing sysctl oid.
+      - name: Widen the ephemeral port range (Unix)
+        if: runner.os == 'Linux' || runner.os == 'macOS'
+        run: |
+          sudo sysctl -w net.ipv4.ip_local_port_range="1024 65535" || true
+          sudo sysctl -w net.inet.ip.portrange.first=1024 || true
+          sudo sysctl -w net.inet.ip.portrange.last=65535 || true
 
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
@@ -98,6 +112,10 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          # See build.yml build-arch: fresh containers get the minimal profile,
+          # which ships no clippy component, so `cargo clippy` fails instantly.
+          components: clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -155,8 +173,10 @@ jobs:
         with:
           name: Lumina Proxy ${{ github.ref_name }}
           generate_release_notes: true
+          # A semver pre-release tag (vX.Y.Z-rc.1) must not present as a
+          # stable release.
           draft: false
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             ./artifacts/lumina-windows-x86_64/lumina-windows-x86_64.tar.gz
             ./artifacts/lumina-linux-x86_64/lumina-linux-x86_64.tar.gz

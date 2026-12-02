@@ -23,6 +23,9 @@ use tokio::time::Instant;
 enum StreamChunkResult {
     /// A single streaming chunk
     Single(OpenAIStreamChunk),
+    /// A frame that parsed but has nothing to forward (Anthropic block
+    /// starts/stops, pings) — silently skipped, not an error.
+    Skip,
     /// Parse error
     Error(String),
 }
@@ -310,18 +313,42 @@ async fn attempt_streaming(
                             ProviderType::Anthropic => {
                                 match serde_json::from_str::<AnthropicStreamChunk>(data) {
                                     Ok(anthropic_chunk) => {
-                                        if let Some(delta) = &anthropic_chunk.delta
-                                            && let Some(text) = &delta.text
-                                        {
-                                            counter.add_delta(text);
+                                        if let Some(delta) = &anthropic_chunk.delta {
+                                            if let Some(text) = &delta.text {
+                                                counter.add_delta(text);
+                                            }
+                                            // Extended-thinking tokens are billed
+                                            // output too; count them so usage is
+                                            // not understated on thinking models.
+                                            if let Some(thinking) = &delta.thinking {
+                                                counter.add_delta(thinking);
+                                            }
                                         }
-                                        StreamChunkResult::Single(
-                                            convert_anthropic_stream_chunk_to_openai(
-                                                &anthropic_chunk,
-                                                created,
-                                                &model,
-                                            ),
-                                        )
+                                        // A real Anthropic stream carries frame
+                                        // types with no OpenAI equivalent (block
+                                        // starts/stops, pings). They must not be
+                                        // surfaced as error chunks to the client.
+                                        let has_content = anthropic_chunk
+                                            .delta
+                                            .as_ref()
+                                            .map(|d| {
+                                                d.text.is_some()
+                                                    || d.thinking.is_some()
+                                                    || d.stop_reason.is_some()
+                                            })
+                                            .unwrap_or(false)
+                                            || anthropic_chunk.usage.is_some();
+                                        if has_content {
+                                            StreamChunkResult::Single(
+                                                convert_anthropic_stream_chunk_to_openai(
+                                                    &anthropic_chunk,
+                                                    created,
+                                                    &model,
+                                                ),
+                                            )
+                                        } else {
+                                            StreamChunkResult::Skip
+                                        }
                                     }
                                     Err(e) => StreamChunkResult::Error(format!(
                                         "Failed to parse Anthropic stream chunk: {}",
@@ -440,6 +467,7 @@ async fn attempt_streaming(
                         };
 
                         match openai_chunk_result {
+                            StreamChunkResult::Skip => continue,
                             StreamChunkResult::Single(mut chunk) => {
                                 if chunk.usage.is_some() && !is_first_chunk {
                                     (*upstream_usage_seen_tx)

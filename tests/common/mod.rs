@@ -325,18 +325,15 @@ pub fn anthropic_reply(content: &str, input_tokens: u32, output_tokens: u32) -> 
     })
 }
 
-/// An Anthropic Messages SSE stream. Used by tests that exercise the Anthropic
-/// upstream streaming wire format.
+/// An Anthropic Messages SSE stream in the **real** event shape.
+///
+/// Real Anthropic SSE puts `id`/`model` only on `message_start`; the per-frame
+/// copies older fixtures carried were an artifact of a parser that required
+/// them on every frame. Keeping the real shape here is the regression test.
 pub fn anthropic_sse(content_parts: &[&str], input_tokens: u32, output_tokens: u32) -> Reply {
-    // Lumina's Anthropic-upstream stream parser reads each `data:` frame as an
-    // `AnthropicStreamChunk`, which requires `id` and `model` on every frame.
-    // Real Anthropic SSE only puts those on `message_start`, but each frame
-    // carries them harmlessly, so the fixture includes them everywhere.
     let mut frames: Vec<(Option<String>, Value)> = vec![(
         Some("message_start".to_string()),
         json!({
-            "id": "msg_mock",
-            "model": "upstream-model",
             "type": "message_start",
             "message": {
                 "id": "msg_mock",
@@ -353,10 +350,8 @@ pub fn anthropic_sse(content_parts: &[&str], input_tokens: u32, output_tokens: u
 
     for part in content_parts {
         frames.push((
-            None,
+            Some("content_block_delta".to_string()),
             json!({
-                "id": "msg_mock",
-                "model": "upstream-model",
                 "type": "content_block_delta",
                 "index": 0,
                 "delta": { "type": "text_delta", "text": part }
@@ -365,18 +360,104 @@ pub fn anthropic_sse(content_parts: &[&str], input_tokens: u32, output_tokens: u
     }
 
     frames.push((
-        None,
+        Some("message_delta".to_string()),
         json!({
-            "id": "msg_mock",
-            "model": "upstream-model",
             "type": "message_delta",
             "delta": { "stop_reason": "end_turn", "stop_sequence": null },
-            "usage": { "input_tokens": input_tokens, "output_tokens": output_tokens }
+            "usage": { "output_tokens": output_tokens }
         }),
     ));
     frames.push((
         Some("message_stop".to_string()),
-        json!({ "id": "msg_mock", "model": "upstream-model", "type": "message_stop" }),
+        json!({ "type": "message_stop" }),
+    ));
+
+    Reply::Sse(frames)
+}
+
+/// An Anthropic Messages SSE stream carrying extended thinking: a thinking
+/// block followed by a text block, in the real frame shape (no per-frame
+/// `id`/`model`). Exercises the thinking-delta forwarding path end to end.
+pub fn anthropic_sse_with_thinking(
+    thinking_parts: &[&str],
+    text_parts: &[&str],
+    input_tokens: u32,
+    output_tokens: u32,
+) -> Reply {
+    let mut frames: Vec<(Option<String>, Value)> = vec![(
+        Some("message_start".to_string()),
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_mock",
+                "type": "message",
+                "role": "assistant",
+                "model": "upstream-model",
+                "content": [],
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": { "input_tokens": input_tokens, "output_tokens": 1 }
+            }
+        }),
+    )];
+
+    frames.push((
+        Some("content_block_start".to_string()),
+        json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": { "type": "thinking", "thinking": "" }
+        }),
+    ));
+    for part in thinking_parts {
+        frames.push((
+            Some("content_block_delta".to_string()),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "thinking_delta", "thinking": part }
+            }),
+        ));
+    }
+    frames.push((
+        Some("content_block_stop".to_string()),
+        json!({ "type": "content_block_stop", "index": 0 }),
+    ));
+
+    frames.push((
+        Some("content_block_start".to_string()),
+        json!({
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": { "type": "text", "text": "" }
+        }),
+    ));
+    for part in text_parts {
+        frames.push((
+            Some("content_block_delta".to_string()),
+            json!({
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": { "type": "text_delta", "text": part }
+            }),
+        ));
+    }
+    frames.push((
+        Some("content_block_stop".to_string()),
+        json!({ "type": "content_block_stop", "index": 1 }),
+    ));
+
+    frames.push((
+        Some("message_delta".to_string()),
+        json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "end_turn", "stop_sequence": null },
+            "usage": { "output_tokens": output_tokens }
+        }),
+    ));
+    frames.push((
+        Some("message_stop".to_string()),
+        json!({ "type": "message_stop" }),
     ));
 
     Reply::Sse(frames)
@@ -413,6 +494,37 @@ pub fn ollama_reply(content: &str, prompt_eval: u32, eval: u32) -> Value {
 // Lumina under test
 // =============================================================================
 
+/// Escape a path for a double-quoted YAML scalar. On Windows the temp dir is
+/// `C:\Users\...\Temp\...`; a raw backslash inside `"..."` starts a YAML
+/// escape sequence, so `\Users` fails with "did not find expected hexadecimal
+/// number" (\U) and any config embedding such a path cannot be parsed — which
+/// is exactly what made the statistics e2e tests kill the whole windows test
+/// run while passing everywhere else. Doubling backslashes makes the scalar
+/// round-trip into the same path on every OS.
+pub fn yaml_path(p: &std::path::Path) -> String {
+    p.to_string_lossy().replace('\\', "\\\\")
+}
+
+/// A per-process unique suffix for temp file names. `pid + nanoseconds` is
+/// NOT unique: two parallel test threads that format their name within the
+/// same clock tick get the same name, and one then validates the other's
+/// half-written file (`Config::load_and_validate` panics with a YAML parse
+/// error far away from the real bug). An atomic counter disambiguates within
+/// the process.
+pub fn unique_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    )
+}
+
 /// A running Lumina instance with its real router.
 pub struct TestServer {
     pub addr: SocketAddr,
@@ -448,14 +560,8 @@ statistics:
 "#
         );
 
-        let path = std::env::temp_dir().join(format!(
-            "lumina-e2e-{}-{}.yaml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let path = std::env::temp_dir()
+            .join(format!("lumina-e2e-{}.yaml", unique_suffix()));
         std::fs::write(&path, &yaml).unwrap();
 
         let config = lumina::config::Config::load_and_validate(path.to_str().unwrap())
@@ -500,14 +606,8 @@ statistics:
     /// Write `yaml` to a temp file, assemble the real state and router, and
     /// serve them on an ephemeral port. Shared by every constructor below.
     async fn spawn_from_yaml(prefix: &str, yaml: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{}.yaml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let path = std::env::temp_dir()
+            .join(format!("{prefix}-{}.yaml", unique_suffix()));
         std::fs::write(&path, yaml).unwrap();
 
         let config = lumina::config::Config::load_and_validate(path.to_str().unwrap())
@@ -564,14 +664,8 @@ statistics:
 "#
         );
 
-        let path = std::env::temp_dir().join(format!(
-            "lumina-auth-{}-{}.yaml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let path = std::env::temp_dir()
+            .join(format!("lumina-auth-{}.yaml", unique_suffix()));
         std::fs::write(&path, &yaml).unwrap();
 
         let config = lumina::config::Config::load_and_validate(path.to_str().unwrap())

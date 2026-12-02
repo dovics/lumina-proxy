@@ -298,7 +298,7 @@ pub struct OpenAITool {
 }
 
 /// Tool choice - can be string or object
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum OpenAIToolChoice {
     String(String), // "auto", "none", "required"
@@ -309,7 +309,7 @@ pub enum OpenAIToolChoice {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OpenAIToolChoiceFunction {
     pub name: String,
 }
@@ -518,8 +518,13 @@ pub struct OllamaToolCall {
 pub struct AnthropicChatRequest {
     pub model: String,
     pub messages: Vec<AnthropicMessage>,
+    /// Anthropic's system prompt. Either a plain string (text-only system
+    /// prompts, the historical shape) or the raw block array the inbound
+    /// Anthropic client sent — block form is what carries `cache_control`,
+    /// which only means something on an Anthropic upstream, so it must not be
+    /// flattened to text on the way through.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub system: Option<String>,
+    pub system: Option<AnthropicSystemPrompt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -541,6 +546,11 @@ pub struct AnthropicChatRequest {
     /// caller who asks for deeper reasoning actually gets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<AnthropicThinking>,
+    /// Request metadata (user id, trace id). Passed through on same-provider
+    /// traffic and reported as dropped elsewhere; previously absent from the
+    /// struct entirely, so serde never even noticed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
 }
 
 /// Anthropic `tool_choice` object
@@ -555,12 +565,17 @@ pub enum AnthropicToolChoice {
     Tool { name: String },
 }
 
-/// Anthropic `thinking` configuration
+/// Anthropic `thinking` configuration.
+///
+/// `budget_tokens` is optional: `{"type": "disabled"}` — what Claude Code
+/// sends on the follow-up turns of a thinking conversation — carries none, and
+/// a required field would make such requests fail to parse.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AnthropicThinking {
     #[serde(rename = "type")]
     pub type_: String,
-    pub budget_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<u32>,
 }
 
 /// A single message in an Anthropic conversation
@@ -631,11 +646,24 @@ pub struct AnthropicUsage {
     pub output_tokens: u32,
 }
 
-/// Anthropic streaming response chunk
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Anthropic streaming response chunk.
+///
+/// Real Anthropic SSE frames are event-shaped (`message_start`,
+/// `content_block_delta`, …) and put `id`/`model` only on `message_start`, so
+/// every field is optional: a frame this proxy does not need (block starts,
+/// ping, signature deltas) still parses instead of being dropped as a parse
+/// error — which used to require every frame to carry `id` and `model`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AnthropicStreamChunk {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub model: String,
+    /// Raw `content_block` object of a `content_block_start` frame, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_block: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delta: Option<AnthropicDelta>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -644,11 +672,20 @@ pub struct AnthropicStreamChunk {
     pub stop_reason: Option<String>,
 }
 
-/// Delta content for Anthropic streaming
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Delta content for Anthropic streaming.
+///
+/// All fields optional: `text_delta` frames carry `text`, `thinking_delta`
+/// frames carry `thinking`, `message_delta` frames carry `stop_reason` — and
+/// none of that lives on `content_block_start` / `content_block_stop` frames.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AnthropicDelta {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub delta_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Extended-thinking text. Flows to OpenAI clients as `delta.reasoning`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
 }
@@ -691,16 +728,27 @@ pub struct AnthropicMessagesRequest {
     pub tools: Option<Vec<AnthropicInputTool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<serde_json::Value>,
+    /// Extended-thinking configuration. The budget is mapped onto
+    /// `reasoning_effort` so reasoning-capable upstreams actually think; the
+    /// exact budget cannot survive the OpenAI-shaped intermediate format, so it
+    /// quantizes up to the low/medium/high tiers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<AnthropicThinking>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
 }
 
 /// Anthropic system prompt - either a plain string or an array of text blocks
+///
+/// Blocks are kept as the raw JSON the client sent, so `cache_control`
+/// annotations and fields beyond `type`/`text` survive for same-provider
+/// forwarding instead of being flattened away by an early binding to a narrow
+/// struct.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AnthropicSystemPrompt {
     Text(String),
-    Blocks(Vec<AnthropicTextBlock>),
+    Blocks(Vec<serde_json::Value>),
 }
 
 impl AnthropicSystemPrompt {
@@ -710,21 +758,11 @@ impl AnthropicSystemPrompt {
             AnthropicSystemPrompt::Text(s) => s.clone(),
             AnthropicSystemPrompt::Blocks(blocks) => blocks
                 .iter()
-                .filter_map(|b| b.text.as_ref())
-                .cloned()
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
                 .collect::<Vec<_>>()
                 .join("\n"),
         }
     }
-}
-
-/// A text block inside an Anthropic system prompt
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AnthropicTextBlock {
-    #[serde(rename = "type")]
-    pub content_type: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
 }
 
 /// A single message of an inbound Anthropic conversation

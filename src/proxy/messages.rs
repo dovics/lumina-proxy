@@ -281,6 +281,8 @@ struct SseState {
     started: bool,
     text_block: Option<u32>,
     tool_blocks: Vec<OpenBlock>,
+    /// Index of the currently open `thinking` block, if any.
+    thinking_block: Option<u32>,
     next_index: u32,
     stop_reason: Option<String>,
     counter: Arc<IncrementalTokenCounter>,
@@ -329,6 +331,7 @@ pub fn convert_chat_sse_to_anthropic_sse(
         started: false,
         text_block: None,
         tool_blocks: Vec::new(),
+        thinking_block: None,
         next_index: 0,
         stop_reason: None,
         counter: Arc::new(IncrementalTokenCounter::new()),
@@ -387,6 +390,38 @@ pub fn convert_chat_sse_to_anthropic_sse(
                 };
 
                 for choice in &chunk.choices {
+                    // Reasoning deltas (thinking upstreams) surface as
+                    // Anthropic `thinking_delta` inside their own block, before
+                    // any text block: an Anthropic client reads the reasoning
+                    // the same way it would from a native stream.
+                    if let Some(reasoning) = &choice.delta.reasoning
+                        && !reasoning.is_empty()
+                    {
+                        state.counter.add_delta(reasoning);
+                        let index = match state.thinking_block {
+                            Some(i) => i,
+                            None => {
+                                let opening = open_block_event(
+                                    &mut state,
+                                    "thinking",
+                                    json!({ "thinking": "" }),
+                                );
+                                out.push_str(&opening);
+                                let i = state.next_index - 1;
+                                state.thinking_block = Some(i);
+                                i
+                            }
+                        };
+                        out.push_str(&anthropic_event(
+                            "content_block_delta",
+                            json!({
+                                "type": "content_block_delta",
+                                "index": index,
+                                "delta": { "type": "thinking_delta", "thinking": reasoning }
+                            }),
+                        ));
+                    }
+
                     if let Some(text) = &choice.delta.content
                         && !text.is_empty()
                     {
@@ -516,6 +551,12 @@ pub fn convert_chat_sse_to_anthropic_sse(
                         closing.push_str(&anthropic_event(
                             "content_block_stop",
                             json!({ "type": "content_block_stop", "index": block.index }),
+                        ));
+                    }
+                    if let Some(index) = state.thinking_block {
+                        closing.push_str(&anthropic_event(
+                            "content_block_stop",
+                            json!({ "type": "content_block_stop", "index": index }),
                         ));
                     }
 

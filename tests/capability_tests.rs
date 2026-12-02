@@ -151,7 +151,10 @@ fn anthropic_turns_reasoning_effort_into_a_thinking_budget() {
     let out = convert_openai_to_anthropic(&parsed).unwrap();
     let thinking = out.thinking.expect("thinking enabled");
     assert_eq!(thinking.type_, "enabled");
-    assert!(thinking.budget_tokens >= 1024, "budget must be usable");
+    assert!(
+        thinking.budget_tokens.unwrap_or(0) >= 1024,
+        "budget must be usable"
+    );
 }
 
 #[test]
@@ -212,14 +215,16 @@ fn anthropic_reports_parameters_it_cannot_express() {
     ));
     let report = dropped_params_owned(&parsed, ProviderType::Anthropic);
 
-    for expected in ["seed", "logprobs", "logit_bias", "store", "metadata"] {
+    for expected in ["seed", "logprobs", "logit_bias", "store"] {
         assert!(
             report.iter().any(|r| r == expected),
             "expected {expected} in {report:?}"
         );
     }
-    // Fields Anthropic *does* support must never be reported.
+    // Fields Anthropic *does* support must never be reported: metadata is
+    // forwarded since the Anthropic outbound request carries it.
     assert!(!report.iter().any(|r| r == "top_k"));
+    assert!(!report.iter().any(|r| r == "metadata"));
 }
 
 #[test]

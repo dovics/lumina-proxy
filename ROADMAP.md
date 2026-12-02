@@ -139,10 +139,11 @@
 - **Responses API**：`input_image` parts 不再被拍平丢图，转成 `image_url` parts 进入同一条链路。
 - **验收**：`tests/vision_tests.rs` 13 条——openai/anthropic/gemini/ollama 四条 route 的出口 wire 格式（MockUpstream 记录）、Anthropic 入站 image 块双向、tool_result 内图像拒绝、Responses `input_image`、流式带图、URL 图从 anthropic 向 vision-capable 上游 failover。反向断言：不支持的 provider 422 且上游零请求。
 
-### 3.5 Anthropic 入站能力补齐
-- **现状**：`convert_anthropic_messages_to_chat`（`src/convert.rs:824`）只处理 `text` / `tool_use` / `tool_result`；`thinking` 块、`cache_control`、`top_k`、`metadata`、`tool_choice` 全部忽略，出站 `AnthropicChatRequest` 也没有 `tool_choice`（`src/types.rs:349`）。
-- **方案**：补 `tool_choice` 双向映射、`top_k`、`thinking.budget_tokens`（能映射到 `reasoning_effort` 的就映射，否则标注丢弃）、`cache_control` 透传到同构 provider。
-- **验收**：Claude Code 的 tool_choice / thinking 场景跑通（与 `docs/claude-code-setup.md` 的实际用法对齐）。
+### 3.5 Anthropic 入站能力补齐 ✅ done（2026-12-01）
+- **做了**：入站 `tool_choice` 双向映射（`any` ↔ `required`、命名 tool 双向、`none` 无等价时由 `dropped_params` 报告）；入站 `top_k`（Anthropic `top_k` / Gemini `topK`）与 `metadata`（透传到 Anthropic 出站，新增该字段）；`thinking`（顶层配置 + 消息内 thinking 块）映射到 `reasoning_effort`——精确 budget 无法在 OpenAI 形态的中间格式存活，量化为档位，thinking 上游由此真正开思考；`cache_control` 以原始 blocks 形式往返（system 块保留原样，同构 provider 收到完整注解）。
+- **顺带修复的工具轮次断裂**：OpenAI → Anthropic 出站补齐 `tool_calls` → `tool_use`、`tool` 消息 → `tool_result`（此前多轮工具对话发给 Anthropic 上游会丢掉所有工具调用，上游当作从未调用过工具继续答）。
+- **流式修复**：真实 Anthropic SSE 的 `id`/`model` 只在 `message_start` 帧——旧结构每帧必填，导致除首帧外全部解析失败被静默丢弃；改为事件形态全可选，空帧跳过不再以错误块透出。`thinking_delta` 计入 output tokens 并以 thinking 块转发给 Anthropic 客户端（OpenAI 侧为 `delta.reasoning`）。
+- **验收**：Claude Code 的 tool_choice / thinking 场景跑通。`tests/wire_format_tests.rs` +8（真实 Claude Code 载荷入站 → 各 provider 出站 wire 断言、cache_control 往返、tool 对话往返、真实 SSE 帧形态）；`tests/vision_tests.rs` +6 e2e（MockUpstream 记录 wire：thinking/top_k/metadata/tool_choice/cache_control 到 anthropic 上游、top_k 到 gemini、named tool_choice 到 openai、tool 对话往返、thinking_delta 流式转发）。全量 209 测试绿。
 
 ### 3.6 补充端点
 - `/v1/embeddings`（RAG/工具链刚需，纯透传即可）、`/v1/completions`（legacy SDK）、`/v1/audio/transcriptions`（透传）暂缺。
@@ -212,7 +213,7 @@
 |---|---|---|
 | **S0 ✅ 已完成** | 推 pending commit；切 `v0.2.0` 并打 tag；修 §1.1–§1.6 六个缺陷 | 五个端点路径（含 anthropic 入站与 native responses 双模式）端到端验证通过；统计三行落盘；clippy/test/fmt 全绿 |
 | **S1（v0.3.0）** | §3.1 e2e 基建 → §2.1 故障转移 → §2.2 超时 → §2.3 models 并发缓存 → §2.4/2.5 | 压测无挂死；failover 有 e2e 覆盖 |
-| **S2（v0.4.0）** | §3.2 usage 规范 ✅ → §3.3 参数补齐 ✅ → §3.4 多模态 ✅ → §3.5 Anthropic 补齐 → §3.6 embeddings | OpenAI/Anthropic 官方 SDK 直连无感 |
+| **S2（v0.4.0）** | §3.2 usage 规范 ✅ → §3.3 参数补齐 ✅ → §3.4 多模态 ✅ → §3.5 Anthropic 补齐 ✅ → §3.6 embeddings | OpenAI/Anthropic 官方 SDK 直连无感 |
 | **S3（v0.5.0）** | §4.1 metrics → §4.3 request id → §4.5/4.6 热重载与日志诚实性 → §5 分发 | Grafana 面板可查；ARM 有产物 |
 | **S4（v1.0）** | §6 多租户（先设计文档） | 设计评审通过后再拆实现 |
 

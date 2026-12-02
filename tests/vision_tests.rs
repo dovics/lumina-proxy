@@ -586,3 +586,257 @@ async fn image_fails_over_from_text_only_to_vision_upstream() {
         "https://example.com/cat.png"
     );
 }
+
+// =============================================================================
+// Anthropic inbound capability: thinking / top_k / tool_choice / cache_control
+// (ROADMAP §3.5 — Claude Code's actual usage must survive the proxy)
+// =============================================================================
+
+/// A Claude Code style request exercising every field §3.5 covers.
+fn capability_body(model: &str) -> Value {
+    json!({
+        "model": model,
+        "max_tokens": 16000,
+        "top_k": 20,
+        "metadata": { "user_id": "user_abc" },
+        "thinking": { "type": "enabled", "budget_tokens": 8000 },
+        "tool_choice": { "type": "tool", "name": "lookup" },
+        "system": [
+            { "type": "text", "text": "You are terse.", "cache_control": { "type": "ephemeral" } }
+        ],
+        "tools": [{
+            "name": "lookup",
+            "description": "Look things up",
+            "input_schema": { "type": "object", "properties": { "q": { "type": "string" } } }
+        }],
+        "messages": [{ "role": "user", "content": "Weather in Paris?" }]
+    })
+}
+
+#[tokio::test]
+async fn anthropic_inbound_thinking_top_k_metadata_tool_choice_reach_anthropic_upstream() {
+    let upstream = MockUpstream::with_reply(Reply::Json(anthropic_reply("sunny", 7, 3))).await;
+
+    let routes = format!(
+        r#"routes:
+  - model_name: "via-messages"
+    provider_type: "anthropic"
+    base_url: "{url}"
+    api_key: "sk-ant-test"
+    enabled: true"#,
+        url = upstream.url
+    );
+    let (server, _) = TestServer::start(&routes, "").await;
+
+    let (status, resp) = messages_chat(&server, capability_body("via-messages")).await;
+    assert_eq!(status, 200, "body: {resp}");
+
+    let hit = upstream.only_request_at("/v1/messages");
+    assert_eq!(hit.body["top_k"], 20, "top_k must be on the wire");
+    assert_eq!(
+        hit.body["metadata"]["user_id"], "user_abc",
+        "metadata must be on the wire"
+    );
+    assert_eq!(
+        hit.body["thinking"]["type"], "enabled",
+        "a thinking request must reach a thinking upstream with thinking on"
+    );
+    assert!(
+        hit.body["thinking"]["budget_tokens"].as_u64().unwrap_or(0) >= 1024,
+        "the thinking budget must be usable, wire was: {}",
+        hit.body
+    );
+    assert_eq!(hit.body["tool_choice"]["type"], "tool");
+    assert_eq!(hit.body["tool_choice"]["name"], "lookup");
+    // cache_control system blocks round-trip to the same-provider upstream.
+    assert_eq!(
+        hit.body["system"][0]["cache_control"]["type"], "ephemeral",
+        "cache_control must survive the round trip: {}",
+        hit.body
+    );
+    assert_eq!(hit.body["system"][0]["text"], "You are terse.");
+}
+
+#[tokio::test]
+async fn anthropic_inbound_top_k_reaches_gemini_upstream() {
+    let upstream = MockUpstream::with_reply(Reply::Json(gemini_reply("sunny", 7, 3))).await;
+
+    let routes = format!(
+        r#"routes:
+  - model_name: "via-messages"
+    provider_type: "gemini"
+    base_url: "{url}"
+    api_key: "g-key"
+    enabled: true"#,
+        url = upstream.url
+    );
+    let (server, _) = TestServer::start(&routes, "").await;
+
+    let (status, resp) = messages_chat(&server, capability_body("via-messages")).await;
+    assert_eq!(status, 200, "body: {resp}");
+
+    let hit = upstream.only_request_at("generateContent");
+    assert_eq!(
+        hit.body["generationConfig"]["topK"], 20,
+        "top_k must map to Gemini's generationConfig.topK"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_inbound_tool_choice_named_reaches_openai_upstream() {
+    let upstream = MockUpstream::with_reply(Reply::Json(openai_reply("unused", 1, 1))).await;
+
+    let routes = format!(
+        r#"routes:
+  - model_name: "via-messages"
+    provider_type: "openai-compatible"
+    url: "{url}/v1/chat/completions"
+    api_key: "test-key"
+    enabled: true"#,
+        url = upstream.url
+    );
+    let (server, _) = TestServer::start(&routes, "").await;
+
+    let (status, resp) = messages_chat(&server, capability_body("via-messages")).await;
+    assert_eq!(status, 200, "body: {resp}");
+
+    let hit = upstream.only_request_at("/v1/chat/completions");
+    assert_eq!(hit.body["tool_choice"]["type"], "function");
+    assert_eq!(hit.body["tool_choice"]["function"]["name"], "lookup");
+}
+
+#[tokio::test]
+async fn anthropic_inbound_tool_conversation_round_trips_to_anthropic_upstream() {
+    // A multi-turn tool conversation — Claude Code mid-task — must keep
+    // tool_use / tool_result on the wire toward the same-shaped upstream.
+    let upstream = MockUpstream::with_reply(Reply::Json(anthropic_reply("done", 7, 3))).await;
+
+    let routes = format!(
+        r#"routes:
+  - model_name: "via-messages"
+    provider_type: "anthropic"
+    base_url: "{url}"
+    api_key: "sk-ant-test"
+    enabled: true"#,
+        url = upstream.url
+    );
+    let (server, _) = TestServer::start(&routes, "").await;
+
+    let body = json!({
+        "model": "via-messages",
+        "max_tokens": 256,
+        "tools": [{
+            "name": "lookup",
+            "description": "d",
+            "input_schema": { "type": "object" }
+        }],
+        "messages": [
+            { "role": "user", "content": "Weather?" },
+            { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "toolu_1", "name": "lookup", "input": { "q": "paris" } }
+            ]},
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "toolu_1", "content": "18C" }
+            ]}
+        ]
+    });
+
+    let (status, resp) = messages_chat(&server, body).await;
+    assert_eq!(status, 200, "body: {resp}");
+
+    let hit = upstream.only_request_at("/v1/messages");
+    let assistant = &hit.body["messages"][1];
+    assert_eq!(assistant["content"][0]["type"], "tool_use");
+    assert_eq!(assistant["content"][0]["id"], "toolu_1");
+    assert_eq!(assistant["content"][0]["input"]["q"], "paris");
+    let result = &hit.body["messages"][2];
+    assert_eq!(result["role"], "user");
+    assert_eq!(result["content"][0]["type"], "tool_result");
+    assert_eq!(result["content"][0]["tool_use_id"], "toolu_1");
+}
+
+#[tokio::test]
+async fn anthropic_inbound_streaming_forwards_thinking_deltas() {
+    // Real Anthropic frame shape (id/model on message_start only) with a
+    // thinking block: the deltas must surface to the client and not be
+    // swallowed as parse errors.
+    let upstream = MockUpstream::with_reply(anthropic_sse_with_thinking(
+        &["because ", "2+2"],
+        &[" is ", "4"],
+        9,
+        4,
+    ))
+    .await;
+
+    let routes = format!(
+        r#"routes:
+  - model_name: "via-messages"
+    provider_type: "anthropic"
+    base_url: "{url}"
+    api_key: "sk-ant-test"
+    enabled: true"#,
+        url = upstream.url
+    );
+    let (server, _) = TestServer::start(&routes, "").await;
+
+    let mut body = json!({
+        "model": "via-messages",
+        "max_tokens": 256,
+        "messages": [{ "role": "user", "content": "What is 2+2?" }]
+    });
+    body["stream"] = json!(true);
+
+    let resp = server
+        .client
+        .post(server.url("/v1/messages"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let text = resp.text().await.unwrap();
+
+    // message_start first, then thinking deltas, then text deltas.
+    assert!(text.contains("event: message_start"), "body was: {text}");
+    assert!(
+        text.contains("\"type\":\"thinking_delta\""),
+        "thinking deltas must reach the client: {text}"
+    );
+    assert!(text.contains("because "), "body was: {text}");
+    assert!(text.contains("\"type\":\"text_delta\""), "body was: {text}");
+    assert!(text.contains("\"text\":\" is \""), "body was: {text}");
+    assert!(text.contains("event: message_stop"), "body was: {text}");
+    assert!(
+        !text.contains("event: error"),
+        "block start/stop frames must not surface as errors: {text}"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_upstream_stream_with_real_sse_frame_shape() {
+    // The fixture now uses the real Anthropic SSE shape (id/model on
+    // message_start only). Every frame must be consumed, none dropped.
+    let upstream = MockUpstream::with_reply(anthropic_sse(&["a", "b"], 5, 2)).await;
+
+    let routes = format!(
+        r#"routes:
+  - model_name: "m"
+    provider_type: "anthropic"
+    base_url: "{url}"
+    api_key: "sk-ant-test"
+    enabled: true"#,
+        url = upstream.url
+    );
+    let (server, _) = TestServer::start(&routes, "").await;
+
+    let body = json!({
+        "model": "m",
+        "stream": true,
+        "messages": [{ "role": "user", "content": "hi" }]
+    });
+    let (status, text) = server.stream(body).await;
+    assert_eq!(status, StatusCode::OK, "body: {text}");
+    assert!(text.contains("\"content\":\"a\""), "body was: {text}");
+    assert!(text.contains("\"content\":\"b\""), "body was: {text}");
+    assert!(text.contains("data: [DONE]"), "body was: {text}");
+}

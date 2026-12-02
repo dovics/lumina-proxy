@@ -131,7 +131,7 @@ fn test_openai_to_anthropic_conversion() {
     let anthropic_req = convert_openai_to_anthropic(&openai_req).unwrap();
     assert_eq!(anthropic_req.model, "claude-3-opus-20240229");
     assert_eq!(
-        anthropic_req.system,
+        anthropic_req.system.as_ref().map(|s| s.as_text()),
         Some("You are a helpful assistant.".to_string())
     );
     assert_eq!(anthropic_req.messages.len(), 1);
@@ -212,10 +212,9 @@ fn test_anthropic_stream_chunk_to_openai() {
         model: "claude-3-opus".to_string(),
         delta: Some(AnthropicDelta {
             text: Some("Hello".to_string()),
-            stop_reason: None,
+            ..Default::default()
         }),
-        usage: None,
-        stop_reason: None,
+        ..Default::default()
     };
 
     let openai_chunk =

@@ -7,6 +7,8 @@ use std::time::Duration;
 use lumina::config::Config;
 use lumina::stats::{RequestMetrics, StatsWriter};
 
+mod common;
+
 // =============================================================================
 // Statistics: the aggregation task must actually be running
 // =============================================================================
@@ -17,14 +19,7 @@ use lumina::stats::{RequestMetrics, StatsWriter};
 /// flush, assert the file exists and holds the aggregated row.
 #[tokio::test]
 async fn aggregation_task_actually_writes_the_stats_file() {
-    let path = std::env::temp_dir().join(format!(
-        "lumina-stats-regression-{}-{}.jsonl",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = std::env::temp_dir().join(format!("lumina-stats-regression-{}.jsonl", common::unique_suffix()));
     let _ = std::fs::remove_file(&path);
 
     let config = lumina::config::StatisticsConfig {
@@ -82,11 +77,14 @@ async fn aggregation_task_actually_writes_the_stats_file() {
         .await
         .unwrap();
 
-    // Wait up to ~3s for the interval tick to fire.
+    // Wait up to ~3s for the interval tick to fire. Require a trailing
+    // newline so a read racing the line-by-line flush cannot observe a torn
+    // row.
     let mut found = None;
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if let Ok(content) = std::fs::read_to_string(&path)
+            && content.ends_with('\n')
             && !content.trim().is_empty()
         {
             found = Some(content);
@@ -109,14 +107,7 @@ async fn aggregation_task_actually_writes_the_stats_file() {
 /// Statistics disabled must not create a task or a file (no surprise I/O).
 #[tokio::test]
 async fn disabled_statistics_writes_nothing() {
-    let path = std::env::temp_dir().join(format!(
-        "lumina-stats-disabled-{}-{}.jsonl",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = std::env::temp_dir().join(format!("lumina-stats-disabled-{}.jsonl", common::unique_suffix()));
     let _ = std::fs::remove_file(&path);
 
     let config = lumina::config::StatisticsConfig {
@@ -152,14 +143,7 @@ async fn disabled_statistics_writes_nothing() {
 // =============================================================================
 
 fn write_temp_config(body: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "lumina-cfg-{}-{}.yaml",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = std::env::temp_dir().join(format!("lumina-cfg-{}.yaml", common::unique_suffix()));
     std::fs::write(&path, body).unwrap();
     path
 }
