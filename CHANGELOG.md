@@ -64,6 +64,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   upstream) — an answer that quietly ignores the picture is worse than an
   error. Images nested in Anthropic `tool_result` blocks have no OpenAI
   representation and are rejected the same way.
+- **Request IDs: every request is traceable end to end.** Every response now
+  carries an `x-request-id` header: the client's own ID when it sent one
+  (echoed verbatim, forwarded to the upstream so its logs can be correlated
+  too), or a generated `{timestamp}-{counter}-{pid}` ID that is unique per
+  request — replacing the old hardcoded `req_{pid}`, which gave every request
+  in a process the same useless value. The ID is attached to a `request`
+  tracing span wrapping the whole handler chain (so every log line a request
+  produces carries `request_id`, including auth rejections that never reach a
+  handler), forwarded to upstreams on every endpoint (chat streaming and
+  non-streaming, Responses, Anthropic Messages, embeddings/completions/audio
+  passthrough, models probing), and recorded in statistics: each stats.jsonl
+  row now carries `last_request_id`, the ID of the most recent request in the
+  aggregation window, joining a stats line with the log lines and upstream
+  records of that request.
 
 ## [0.3.1] - 2026-12-01
 

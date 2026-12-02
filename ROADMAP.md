@@ -165,10 +165,11 @@
 - 现在只有 `lumina [config_path]`，无 `--version`、无 `--check-config`、无 reload 客户端。
 - 目标：`lumina run|check|reload [--config path]`；`check` 做 YAML 解析 + 校验 + route 冲突/重复 model 报告，退出码可进 CI。
 
-### 4.3 请求 ID 与访问日志
+### 4.3 请求 ID 与访问日志 ✅ 已修（S3）
 - **现状**：`x-request-id` 硬编码 `req_{pid}`（`src/proxy/messages.rs:170`），一个进程内所有请求同 ID，无法排障；其余端点无 request id。
 - **方案**：入站读 `x-request-id`/`X-Request-Id`，没有则生成 ULID/UUID；注入 tracing span，出站带上；响应回写。
 - **验收**：一条请求的「入站 → 路由决策 → 上游 → 统计落盘」日志能用同一个 ID `grep` 串起来。
+- **修复（2026-12）**：`src/proxy/request_id.rs` 中间件统一处理——入站读 `x-request-id`（可见 ASCII ≤128B，非法则重新生成），生成格式 `{timestamp:08x}-{counter:04x}-{pid:04x}`（进程内原子计数器，不引新依赖）；tracing span `request` 覆盖全 handler 链（含 auth 拒绝的响应也带 ID）；所有端点（chat 流/非流、Responses、Anthropic Messages、embeddings/completions/audio 透传、models 探测）经 `apply_auth` 出站时带上该头；`stats.jsonl` 聚合行新增 `last_request_id`。e2e 断言：客户端 ID 原样回写并转发上游、生成 ID 在响应头/上游记录/统计行三处一致、同进程两请求不共 ID。
 
 ### 4.4 成本核算
 - 现只有 token，没有钱。加 `pricing` 配置（按 model 或 provider 的 input/output 单价，支持货币与单位），在 `AggregatedStats` 里加 `cost` 字段。
@@ -217,7 +218,7 @@
 | **S0 ✅ 已完成** | 推 pending commit；切 `v0.2.0` 并打 tag；修 §1.1–§1.6 六个缺陷 | 五个端点路径（含 anthropic 入站与 native responses 双模式）端到端验证通过；统计三行落盘；clippy/test/fmt 全绿 |
 | **S1（v0.3.0）** | §3.1 e2e 基建 → §2.1 故障转移 → §2.2 超时 → §2.3 models 并发缓存 → §2.4/2.5 | 压测无挂死；failover 有 e2e 覆盖 |
 | **S2（v0.4.0）** | §3.2 usage 规范 ✅ → §3.3 参数补齐 ✅ → §3.4 多模态 ✅ → §3.5 Anthropic 补齐 ✅ → §3.6 补充端点 ✅ | OpenAI/Anthropic 官方 SDK 直连无感 |
-| **S3（v0.5.0）** | §4.1 metrics → §4.3 request id → §4.5/4.6 热重载与日志诚实性 → §5 分发 | Grafana 面板可查；ARM 有产物 |
+| **S3（v0.5.0）** | §4.1 metrics → §4.3 request id ✅ → §4.5/4.6 热重载与日志诚实性 → §5 分发 | Grafana 面板可查；ARM 有产物 |
 | **S4（v1.0）** | §6 多租户（先设计文档） | 设计评审通过后再拆实现 |
 
 ---
