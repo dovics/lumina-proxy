@@ -17,14 +17,63 @@ use lumina::server::{build_router, build_state};
 use lumina::tray::TrayManager;
 
 fn main() -> Result<()> {
-    // Get config path from command line argument or use default
-    let config_path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "./config.yaml".to_string());
+    // Minimal flag parsing: everything else stays a config path (documented
+    // behavior). `--check` validates a config file without starting anything
+    // and never touches the network — install.sh's `--check` self-test relies
+    // on both the distinct exit code and that.
+    let args = std::env::args().skip(1);
+    let mut check_only = false;
+    let mut version_only = false;
+    let mut config_path = String::new();
+    for arg in args {
+        match arg.as_str() {
+            "--check" => check_only = true,
+            "-V" | "--version" => version_only = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: lumina [OPTIONS] [CONFIG_PATH]\n\n\
+                     Options:\n  \
+                     --check  Validate the config file and exit (0 valid, 2 invalid)\n  \
+                     -V, --version  Print version and exit\n  \
+                     -h, --help  Show this help\n\n\
+                     Default CONFIG_PATH: ./config.yaml"
+                );
+                return Ok(());
+            }
+            _ => config_path = arg,
+        }
+    }
+    if config_path.is_empty() {
+        config_path = "./config.yaml".to_string();
+    }
+    if version_only {
+        println!("lumina {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
 
     // Validate at startup, not just on reload: a bad port or a route with
     // neither url nor base_url should fail here rather than on first request.
-    let config = Config::load_and_validate(&config_path).map_err(anyhow::Error::msg)?;
+    // A config problem exits 2 (not the generic 1) so scripts — install.sh's
+    // `--check` self-test in particular — can tell "bad config" apart from
+    // other failures.
+    let config = match Config::load_and_validate(&config_path) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(2);
+        }
+    };
+
+    if check_only {
+        println!(
+            "config OK: {} (server {}:{}, {} route(s))",
+            config_path,
+            config.server.host,
+            config.server.port,
+            config.routes.len()
+        );
+        return Ok(());
+    }
 
     // Initialize logging
     init_logging(&config.logging)?;

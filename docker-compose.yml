@@ -1,11 +1,15 @@
 services:
   lumina:
+    # 也可以直接用发布好的多架构镜像（amd64/arm64）：
+    #   image: ghcr.io/dovics/lumina-proxy:latest
     build:
       context: .
       dockerfile: Dockerfile
     ports:
       - "8080:8080"
     volumes:
+      # 复制 config.yaml.local.example 为 config.yaml.local 并填入真实
+      # upstream key（`*.local` 已在 .gitignore 中，密钥不会进仓库）
       - ./config.yaml.local:/app/config.yaml:ro
       - lumina-logs:/app/logs
       - lumina-stats:/app/stats

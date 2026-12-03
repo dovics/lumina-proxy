@@ -14,7 +14,10 @@ target/
 # Documentation
 *.md
 docs/
-assets/
+
+# Only the dashboard shell is compiled in (include_str!); the tray icon
+# assets stay excluded — the tray feature is off in Docker builds.
+assets/icon.*
 
 # CI/CD
 .github/

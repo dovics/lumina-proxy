@@ -24,6 +24,17 @@ jobs:
             target: x86_64-unknown-linux-gnu
             artifact_name: lumina-linux-x86_64
             ext: ""
+          # ARM Linux (Raspberry Pi / ARM cloud hosts). Built on the amd64
+          # runner with the native cross toolchain, WITHOUT the tray feature
+          # (headless machines skip the tray anyway — a no-tray build needs no
+          # GTK/appindicator runtime libraries at all, so the binary runs on
+          # a minimal server as-is). Cross builds can't run the test suite on
+          # the runner; execution is covered by the smoke check below, the
+          # test job, and the Docker arm64 image.
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            artifact_name: lumina-linux-aarch64
+            ext: ""
           - os: macos-latest
             target: x86_64-apple-darwin
             artifact_name: lumina-macos-x86_64
@@ -46,11 +57,22 @@ jobs:
       # carries the headers and pkg-config probes; keeping the set small keeps
       # the apt download short and fragile mirrors out of the loop.
       - name: Install dependencies (Linux)
-        if: matrix.os == 'ubuntu-latest'
+        # The aarch64 target is a no-tray build (see above): it has no GTK
+        # dependency at all and only needs the cross toolchain below.
+        if: matrix.os == 'ubuntu-latest' && matrix.target != 'aarch64-unknown-linux-gnu'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libayatana-appindicator3-dev libgtk-3-dev libxdo-dev pkg-config
+
+      - name: Set up aarch64 cross toolchain
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          # binfmt + qemu-aarch64 so the smoke test below can run the
+          # cross-compiled binary (best-effort — never fails the job).
+          docker run --privileged --rm tonistiigi/binfmt --install arm64 || true
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -72,10 +94,32 @@ jobs:
           sudo sysctl -w net.inet.ip.portrange.last=65535 || true
 
       - name: Build
+        if: matrix.target != 'aarch64-unknown-linux-gnu'
         run: cargo build --release --target ${{ matrix.target }}
 
+      - name: Build (aarch64 cross, no tray)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --no-default-features --target aarch64-unknown-linux-gnu
+
       - name: Run tests
+        # Cross-compiled artifacts can't be executed on this runner; that
+        # target is covered by the smoke test below.
+        if: matrix.target != 'aarch64-unknown-linux-gnu'
         run: cargo test --release --target ${{ matrix.target }}
+
+      - name: Smoke-test the aarch64 artifact
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          # Run the cross-compiled binary under QEMU inside an arm64 Debian
+          # container (its loader/libc match the glibc build target). CI hosts
+          # binfmt-registered arm64 above, so no explicit qemu-aarch64 call is
+          # needed.
+          docker run --rm --platform linux/arm64 \
+            -v "$PWD/target/aarch64-unknown-linux-gnu/release/lumina:/usr/bin/lumina:ro" \
+            -v "$PWD/config.yaml:/tmp/config.yaml:ro" \
+            debian:bookworm-slim lumina --check /tmp/config.yaml
 
       - name: Prepare artifact
         shell: bash
@@ -180,6 +224,7 @@ jobs:
           files: |
             ./artifacts/lumina-windows-x86_64/lumina-windows-x86_64.tar.gz
             ./artifacts/lumina-linux-x86_64/lumina-linux-x86_64.tar.gz
+            ./artifacts/lumina-linux-aarch64/lumina-linux-aarch64.tar.gz
             ./artifacts/lumina-macos-x86_64/lumina-macos-x86_64.tar.gz
             ./artifacts/lumina-macos-aarch64/lumina-macos-aarch64.tar.gz
             ./artifacts/lumina-arch-x86_64/lumina-arch-x86_64.tar.gz

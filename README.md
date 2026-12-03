@@ -92,8 +92,32 @@ Notes for both modes:
 - After installing, edit the config file with your upstream API keys and
   restart the service (or hot-reload via `POST /v1/admin/reload-config`).
 - Supported distros: Debian/Ubuntu, Fedora/RHEL/Rocky/Alma, Arch/Manjaro,
-  openSUSE (x86_64; other architectures need building from source with
-  `--no-default-features`).
+  openSUSE, on both **x86_64 and aarch64** (Raspberry Pi / ARM cloud hosts).
+  The aarch64 artifact is a no-tray build and needs no GTK libraries at all.
+  Run the self-test first if you want a dry run (checks prerequisites,
+  downloads the artifact, verifies the binary and config parsing):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dovics/lumina-proxy/main/install.sh | bash -s --check
+```
+
+### Docker
+
+Multi-arch images (amd64 + arm64) are published to `ghcr.io/dovics/lumina-proxy`
+on every `main` push and version tag:
+
+```bash
+docker pull ghcr.io/dovics/lumina-proxy:latest
+
+# Run with your own config (see config.yaml.local.example):
+docker run -d --name lumina -p 8080:8080 \
+  -v "$PWD/config.yaml.local:/app/config.yaml:ro" \
+  ghcr.io/dovics/lumina-proxy:latest
+```
+
+Or use the provided `docker-compose.yml` (it mounts `./config.yaml.local`).
+The image is a no-tray build; the container listens on `0.0.0.0:8080` and
+runs as a non-root user.
 
 ### Creating a Release
 
@@ -104,7 +128,10 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-GitHub Actions will automatically build all platforms and create a release with the artifacts.
+GitHub Actions will automatically build all platforms (Linux x86_64 +
+aarch64, macOS x86_64 + Apple Silicon, Windows, Arch) and create a release
+with the artifacts; the Docker workflow additionally publishes the
+multi-arch ghcr.io image.
 
 ### Build from Source
 

@@ -8,6 +8,25 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Distribution: multi-arch Docker images, ARM Linux install, hardened
+  systemd units, `--check` self-test.** Docker images are now published to
+  `ghcr.io/dovics/lumina-proxy` (amd64 + arm64, one manifest) on every
+  `main` push and version tag — previously CI only built the image and
+  pushed nothing; `docker pull` now works and the runtime stage lost the
+  unused `openssl-dev` build path (TLS is rustls everywhere). The Docker
+  build also no longer fails on the dashboard asset: `include_str!`d files
+  are copied into the build context (`assets/stats_dashboard.html`). ARM
+  Linux (Raspberry Pi / ARM cloud hosts) gets a first-class release
+  artifact: `lumina-linux-aarch64.tar.gz` (no-tray build, cross-compiled on
+  CI, smoke-run under QEMU), and `install.sh` fetches it automatically on
+  aarch64 hosts instead of dying. The installer can now self-check before
+  installing (`bash -s --check`: prerequisites, artifact download, binary
+  execution, config-parse smoke — no system changes). Generated systemd
+  units gain `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`,
+  `PrivateTmp=true` and `MemoryMax=2G` hardening suggestions.
+  `config.yaml.local.example` gives Docker Compose users a
+  copy-and-fill config (`*.local` is already gitignored). (ROADMAP §5)
+
 - **Statistics dashboard: `GET /stats` + `GET /v1/admin/stats` + `GET /healthz`
   and an in-flight gauge.** Observing the proxy no longer means `curl` + `jq`
   over `stats.jsonl`. `/v1/admin/stats` is the JSON aggregation API — since-
