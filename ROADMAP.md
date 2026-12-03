@@ -225,7 +225,11 @@
 
 ## 附：本次核对发现但暂不排期的小项
 
-- `auth.rs:48` token 用 `==` 比较，非恒定时间（本地代理风险低，多租户时随 §6 一起换 `subtle`）。
-- `default_max_files` / `max_size_mb` 等配置项在 `validate()` 里没有交叉校验（如 `rotation: size` 但 `max_size_mb` 为空）。
-- `prd.md` 第 5 节勾选框与第 4.4 节配置示例都已过期（示例里还是 `statistics.file_path`，代码是 `stats_file`），文档需要与实现对齐一次。
+- ~~`auth.rs:48` token 用 `==` 比较，非恒定时间~~ ✅ 已换 `subtle`（主鉴权与
+  forward proxy 鉴权两处，2026-12）。
+- ~~`default_max_files` / `max_size_mb` 等配置项在 `validate()` 里没有交叉校验~~
+  ✅ 已修：`rotation: size` 缺 `max_size_mb`、`max_files: 0` 随配置诚实性修复落地，
+  启用统计缺 `stats_file` 也在加载时报错（2026-12）。
+- ~~`prd.md` 第 5 节勾选框与第 4.4 节配置示例都已过期~~ ✅ 已对齐（2026-12）：
+  勾选框改为完成态并指向 ROADMAP §0，配置示例与 Rust 结构、JSONL 模式同步自实现。
 - **测试策略的教训**：旧测试全在 Rust 里构造结构体，因此「字段名与 wire 格式不一致」「任务从未被 spawn」这类缺陷永远测不出来。v0.3.0 的 e2e 基建（§3.1）优先级应高于其它兼容性工作。

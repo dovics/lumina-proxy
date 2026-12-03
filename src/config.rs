@@ -485,6 +485,13 @@ impl Config {
             }
         }
 
+        // Validate statistics: an enabled collector without a file can only
+        // fail at startup, minutes after the config was accepted. Catch it
+        // here instead.
+        if self.statistics.enabled && self.statistics.stats_file.is_none() {
+            return Err("statistics.enabled requires statistics.stats_file to be set".to_string());
+        }
+
         // Validate logging level
         let valid_levels = ["trace", "debug", "info", "warn", "error"];
         if !valid_levels.contains(&self.logging.level.to_lowercase().as_str()) {

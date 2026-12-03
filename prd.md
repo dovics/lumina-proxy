@@ -1,7 +1,7 @@
 # 产品需求文档 (PRD): Rust 轻量级 LLM 路由代理
 
 **项目代号**: `Lumina-Proxy`
-**版本**: v0.1.0
+**版本**: v0.1.0（初版 PRD；能力现状见 §5 顶部说明，规划以 ROADMAP.md 为准）
 **目标**: 使用 Rust 构建一个内存占用极低、延迟近乎为零的 LLM 统一分发网关。
 
 ---
@@ -179,18 +179,24 @@
 
 ### 4.3.2 OpenAI → Ollama (请求转出)
 
+> 注：以下为代表性字段的映射示意，非穷举清单。完整的字段支持面（tools、vision、
+> `top_k`、`seed`、`presence_penalty`、`frequency_penalty` 等）以 `src/convert.rs`
+> 与 `tests/param_compat_tests.rs`、`tests/wire_format_tests.rs` 为准；无法映射的
+> 参数会通过 `X-Lumina-Dropped-Params` 响应头显式报告，绝不静默丢弃。
+
 | OpenAI 字段 | Ollama 等价字段 | 转换动作 |
 |-------------|----------------|----------|
 | `model` | `model` | 直接拷贝 |
 | `messages[].role` | `messages[].role` | 直接拷贝 |
-| `messages[].content` | `messages[].content` | 直接拷贝 |
-| `temperature` | `temperature` | 直接拷贝 |
-| `top_p` | `top_p` | 直接拷贝 |
-| `max_tokens` | `num_predict` | 字段重命名 |
+| `messages[].content` | `messages[].content`（图像进 `images[]`，仅 base64） | 转换 |
+| `temperature` | `options.temperature` | 直接拷贝 |
+| `top_p` | `options.top_p` | 直接拷贝 |
+| `max_tokens` | `options.num_predict` | 字段重命名 |
 | `stream` | `stream` | 直接拷贝 |
-| `stop` | `stop` | 直接拷贝 |
-| `presence_penalty` | N/A | 丢弃 |
-| `frequency_penalty` | N/A | 丢弃 |
+| `stop` | `options.stop` | 直接拷贝 |
+| `presence_penalty` | `options.presence_penalty` | 直接拷贝 |
+| `frequency_penalty` | `options.frequency_penalty` | 直接拷贝 |
+| `tools` | `tools` | 结构转换 |
 
 **示例**:
 
@@ -235,18 +241,22 @@ OpenAI 输入:
 
 ### 4.3.4 OpenAI → Anthropic (请求转出)
 
+> 注：代表性字段示意，非穷举。`tool_choice`、`top_k`、thinking 块、`cache_control`
+> 等的完整映射见 `src/convert.rs`；无对应物的参数（如 `"none"` 型 `tool_choice`）
+> 经 `X-Lumina-Dropped-Params` 显式报告。
+
 | OpenAI 字段 | Anthropic 等价字段 | 转换动作 |
 |-------------|-------------------|----------|
 | `model` | `model` | 直接拷贝 |
 | `messages[].role` | `messages[].role` | 转换: `user`/`assistant` 保留，`system` → 提取到 `system` 顶级字段 |
-| `messages[].content` | `messages[].content` | 直接拷贝 |
+| `messages[].content` | `messages[].content` | 结构化块转换（含 `image`、`tool_use`、`tool_result`、`thinking`） |
 | `temperature` | `temperature` | 直接拷贝 |
 | `top_p` | `top_p` | 直接拷贝 |
 | `max_tokens` | `max_tokens` | 直接拷贝 |
 | `stream` | `stream` | 直接拷贝 |
 | `stop` | `stop_sequences` | 重命名字段 |
-| `presence_penalty` | N/A | 丢弃 |
-| `frequency_penalty` | N/A | 丢弃 |
+| `tool_choice` | `tool_choice` | 语义映射 |
+| `presence_penalty` / `frequency_penalty` | N/A | 丢弃（显式报告） |
 
 **Anthropic endpoint**: `POST /v1/messages`
 
@@ -291,9 +301,9 @@ OpenAI 输入:
 |-------------|-----------------|----------|
 | `candidates[0].content.parts[0].text` (non-stream) | `choices[0].message.content` | 提取 |
 | `candidates[0].content.parts[0].text` (stream) | `choices[0].delta.content` | 增量提取 |
-| `usageMetadata.totalTokenCount` | `usage.total_tokens` | 使用总和 |
-| `usageMetadata.promptTokenCount` | `usage.prompt_tokens` | 提取 |
-| `usageMetadata.candidatesTokenCount` | `usage.completion_tokens` | 提取 |
+| `usageMetadata.totalTokenCount` | `usage.total_tokens` | 使用总和（容错缺省） |
+| `usageMetadata.promptTokenCount` | `usage.prompt_tokens` | 提取（可缺省） |
+| `usageMetadata.candidatesTokenCount` | `usage.completion_tokens` | 提取（可缺省） |
 | `finishReason` | `choices[0].finish_reason` | 转换映射 |
 
 ### 4.3.8 openai-compatible (透传)
@@ -311,6 +321,16 @@ server:
   port: 8080
   host: "0.0.0.0"          # 默认: "0.0.0.0"
   auth_token: "local-secret-key"  # 可选，不设置则禁用认证
+  # 以下超时项均为可选，括号内为默认值:
+  # connect_timeout_secs: 10      # 连接上游超时
+  # request_timeout_secs: 300     # 非流式请求总超时（流式不适用）
+  # stream_idle_timeout_secs: 120 # 流式响应空闲超时
+  # models_cache_ttl_secs: 60    # /v1/models 探测结果缓存秒数（0 禁用）
+  # cors:                        # 可选，热重载生效
+  #   enabled: true
+  #   origins: ["http://localhost:3000"]   # ["*"] 允许所有来源
+  #   methods: ["GET", "POST", "OPTIONS"]
+  #   headers: ["Content-Type", "Authorization"]
 
 # 日志配置
 logging:
@@ -325,13 +345,17 @@ logging:
     max_size_mb: 100       # 按大小轮转时的最大大小（仅 rotation: "size" 时使用）
     max_files: 5           # 保留最多多少个轮转文件
 
-# Token 统计持久化配置
+# 统计持久化配置（聚合 JSONL: 每 model+provider+upstream 一行，含分位数与 token 汇总）
 statistics:
   enabled: true
-  file_path: "./token_stats.jsonl"  # JSONL 文件路径
-  buffer_seconds: 1.0              # 缓冲写入多少秒后刷盘，减少 IO
+  stats_file: "./stats.jsonl"          # 聚合统计文件路径（必填，当 enabled: true）
+  aggregation_interval_secs: 60        # 聚合刷新间隔（秒，默认 60）
+  # max_buffer_entries_per_key: 10000  # 单键缓冲上限，超过后分位数改由样本估算
 
 # 路由配置
+# 同一 model_name 可配置多条 route 作为加权 upstream：weight 加权随机选择，
+# enabled: false 摘流，upstream_model 指定发往上游的别名。上游失败自动转移
+# （retry 段控制，默认对 429/502/503/504 重试，指数退避）。
 routes:
   - model_name: "gpt-4o"
     provider_type: "openai"          # openai | ollama | anthropic | gemini | openai-compatible
@@ -360,9 +384,18 @@ routes:
   - model_name: "llama3:8b"
     provider_type: "ollama"
     base_url: "http://localhost:11434"  # Ollama 填写 base URL，自动拼接 /api/chat
-    api_key: "ollama"                     # Ollama 本地通常不需要，可填任意值
     enabled: true
 ```
+
+**配置说明**:
+- 对于需要自动拼接 path 的提供商 (ollama, anthropic, gemini)，使用 `base_url`
+- 对于 openai 和 openai-compatible，可以直接使用完整 `url`
+- `api_key` 对本地服务（如 Ollama）可省略；`model_name` 精确匹配请求的 `model` 字段
+- `use_native_responses: true` 可让支持 Responses API 的 openai-compatible 上游走原生端点
+
+**校验**：`Config::validate()` 在加载与热重载前运行，无 endpoint 的 route、
+`weight: 0`、`rotation: "size"` 但 `max_size_mb` 缺失、`max_files: 0`、启用统计但
+缺 `stats_file` 等不一致组合都会被拒绝，旧配置继续生效。
 
 **配置说明**:
 - 对于需要自动拼接 path 的提供商 (ollama, anthropic, gemini)，使用 `base_url`
@@ -370,46 +403,62 @@ routes:
 
 ### 4.4.1 Rust 配置结构 (Serde)
 
+> 以 `src/config.rs` 实际定义为准，以下为同步自实现的关键结构（省略字段注释）。
+> 所有配置结构体均实现 `PartialEq`，供热重载对比与测试使用。
+
 ```rust
 pub struct Config {
     pub server: ServerConfig,
-    pub logging: Option<LoggingConfig>,
-    pub statistics: Option<StatisticsConfig>,
+    pub http_forward_proxy: Option<HttpForwardProxyConfig>,
+    pub logging: LoggingConfig,
+    pub statistics: StatisticsConfig,
     pub routes: Vec<RouteConfig>,
+    pub retry: Option<RetryConfig>,   // 缺省即默认故障转移配置
+    // 运行时字段（version / loaded_at）不参与反序列化
 }
 
 pub struct ServerConfig {
     pub port: u16,
     pub host: String,
     pub auth_token: Option<String>,
+    pub proxy: Option<ProxyConfig>,            // 出站 HTTP(S) 代理
+    pub cors: Option<CorsConfig>,              // 热重载生效
+    pub connect_timeout_secs: Option<u64>,     // 默认 10
+    pub request_timeout_secs: Option<u64>,     // 默认 300
+    pub stream_idle_timeout_secs: Option<u64>, // 默认 120
+    pub models_cache_ttl_secs: Option<u64>,    // 默认 60
 }
 
 pub struct LoggingConfig {
-    pub level: LevelFilter,
-    pub console: bool,
+    pub level: String,
+    pub console: bool,                 // 默认 false
     pub file: Option<FileLoggingConfig>,
 }
 
 pub struct FileLoggingConfig {
     pub enabled: bool,
-    pub path: String,
-    pub rotation: RotationStrategy,
-    pub max_size_mb: Option<u64>,
-    pub max_files: Option<u32>,
+    pub path: Option<String>,          // 默认 "./lumina.log"
+    pub rotation: Option<RotationStrategy>, // 默认 Never
+    pub max_size_mb: Option<u64>,      // rotation: "size" 时必填 >= 1
+    pub max_files: Option<u32>,        // 默认 5；轮转文件保留数
 }
 
 pub struct StatisticsConfig {
     pub enabled: bool,
-    pub file_path: String,
-    pub buffer_seconds: Option<f64>,
+    pub stats_file: Option<String>,    // enabled: true 时必填
+    pub aggregation_interval_secs: Option<u64>,       // 默认 60
+    pub max_buffer_entries_per_key: Option<u64>, // 默认 10000，内存有界
 }
 
 pub struct RouteConfig {
-    pub model_name: String,  // 精确匹配
+    pub model_name: String,             // 精确匹配
+    pub upstream_model: Option<String>, // 发往上游的别名
     pub provider_type: ProviderType,
     pub base_url: Option<String>,  // For providers that need auto-path
     pub url: Option<String>,       // For openai / openai-compatible
-    pub api_key: String,
+    pub api_key: Option<String>,   // 本地服务可省略
+    pub use_native_responses: bool,
+    pub weight: u32,               // 默认 1，>= 1
     pub enabled: bool,
 }
 
@@ -423,7 +472,7 @@ pub enum ProviderType {
 
 pub enum RotationStrategy {
     Daily,
-    Size,
+    Size,   // 按 max_size_mb 真实按大小轮转，保留 max_files 代
     Never,
 }
 ```
@@ -471,38 +520,46 @@ pub enum RotationStrategy {
 
 ### 4.6.1 文件格式: 换行分隔 JSON (JSONL)
 
-每个请求追加一行 JSON:
+按聚合窗口（默认 60s，`aggregation_interval_secs` 可调）写入，每行是一个
+`model + provider + upstream` 键的聚合行（`AggregatedStats`）:
 
 ```json
-{"timestamp":"2025-04-20T12:34:56Z","model":"llama3:8b","provider":"ollama","prompt_tokens":123,"completion_tokens":456,"total_tokens":579,"duration_ms":1234,"status":"success"}
-{"timestamp":"2025-04-20T12:35:10Z","model":"gpt-4o","provider":"openai","prompt_tokens":512,"completion_tokens":200,"total_tokens":712,"duration_ms":3500,"status":"success"}
-{"timestamp":"2025-04-20T12:35:15Z","model":"deepseek-coder","provider":"openai-compatible","prompt_tokens":1000,"completion_tokens":800,"total_tokens":1800,"duration_ms":2800,"status":"error","error_message":"request timeout"}
+{"period_start":"2026-11-30T01:32:44.603142894Z","period_end":"2026-11-30T01:32:45.603142894Z","model":"load","provider":"openaicompatible","upstream":"http://127.0.0.1:43499/v1/chat/completions","request_count":69,"success_count":69,"error_count":0,"avg_duration_ms":10605.1,"p50_duration_ms":10472.0,"p95_duration_ms":10972.0,"p99_duration_ms":10972,"avg_ttft_ms":null,"avg_tpot_ms":null,"total_prompt_tokens":483,"total_completion_tokens":207,"quantiles_sampled":true,"last_request_id":"...","client_error_count":0,"server_error_count":0,"retry_count":0}
 ```
+
+- 分位数（p50/p95/p99）、TTFT、TPOT 按键聚合；上游 4xx/5xx 与重试次数单列，
+  失败的转移尝试也各自成行，可在仪表盘上看到上游错误率
+- 聚合窗口内单键缓冲超过 `max_buffer_entries_per_key`（默认 10000）时，
+  计数与 token 汇总仍精确，分位数改由固定大小样本估算，该行标
+  `quantiles_sampled: true`——内存占用有界
+- `last_request_id` 是窗口内最近一个请求的 ID，可与日志及上游记录按 ID 串联
+- 进程启动以来的实时聚合还通过 `GET /v1/admin/stats` 暴露（见 §4.1 仪表盘）
 
 ### 4.6.2 设计理由
 
 - **JSONL**: 简单追加，无需重写整个文件，易于后续解析分析
-- **一行一请求**: 原子追加，OS 保证不会损坏日志
-- **包含所有相关字段**: 时间、模型、提供商、状态、错误信息，便于排障
+- **一行一聚合键一窗口**: 按 `model + provider + upstream` 聚合后落盘，文件大小
+  与请求数解耦，长跑不膨胀
+- **内存有界**: 单键缓冲超限后分位数改由固定大小样本估算，精确计数不受影响
 - **可直接处理**: 可以用 `grep` 和 `jq` 直接查询统计
 
 ### 4.6.3 性能优化
 
-- **缓冲写入**: 可配置缓冲刷新（默认 1 秒），减少系统调用
-- **异步 IO**: 使用 `tokio::fs` 不阻塞请求处理
+- **异步写入**: 聚合在后台任务中按周期刷盘，不阻塞请求处理
 - **原子追加**: 每次写入原子性，不会造成日志损坏
+- **缓冲有界**: 超限后降级为样本估算分位数，而不是无界增长（v0.3.x 修复）
 
 ### 4.6.4 数据查询示例
 
-使用 `jq` 按日汇总 Token 使用量:
+按日汇总 Token 使用量（字段名以实际 `AggregatedStats` 序列化为准）:
 ```bash
-cat token_stats.jsonl | jq -s '
-  group_by(.timestamp[0:10]) |
+cat stats.jsonl | jq -s '
+  group_by(.period_start[0:10]) |
   map({
-    date: .[0].timestamp[0:10],
-    total_prompt: (map(.prompt_tokens) | add),
-    total_completion: (map(.completion_tokens) | add),
-    total_requests: length
+    date: .[0].period_start[0:10],
+    total_prompt: (map(.total_prompt_tokens) | add),
+    total_completion: (map(.total_completion_tokens) | add),
+    total_requests: (map(.request_count) | add)
   })
 '
 ```
@@ -526,9 +583,11 @@ cat token_stats.jsonl | jq -s '
 ### 4.7.2 功能特性
 
 - **双输出**: 可配置同时输出到控制台、文件，或只输出到一个
-- **结构化日志**: 所有字段都是机器可解析的 JSON 格式
-- **日志轮转**: 支持按日轮转或按大小轮转
-- **自动清理**: 可配置保留最多个数轮转日志，自动删除旧文件
+- **结构化日志**: 文件输出为 JSON 格式（tracing-subscriber json fmt），控制台为人类可读格式
+- **日志轮转**: `rotation: "daily"`（tracing-appender）或 `"size"`（自实现
+  `SharedRotatingWriter`：超过 `max_size_mb` 将旧代上移 `<path>.1`、`<path>.2`、…，
+  保留 `max_files` 代，活动日志始终在配置的路径上），或 `"never"`
+- **自动清理**: 超过 `max_files` 代的轮转文件自动删除
 
 ### 4.7.3 日志格式
 
@@ -607,19 +666,24 @@ data: [DONE]
 
 ## 5. 里程碑计划
 
-### v0.1.0 - 最小可用版本
-- [x] 配置解析（支持 YAML + 环境变量）
-- [ ] HTTP 服务器 + 基础认证中间件
-- [ ] 模型路由（精确匹配）
-- [ ] 格式转换（OpenAI ↔ Ollama, OpenAI ↔ Anthropic, OpenAI ↔ Gemini）
-- [ ] Prompt Token 计数 + 流式 Completion Token 增量计数
-- [ ] 日志系统（控制台 + 文件输出）
-- [ ] Token 统计持久化（JSONL）
+> 本节为 PRD 初版的历史里程碑，已不再随实现更新。当前的能力现状与后续规划
+> 以仓库根目录的 `ROADMAP.md` 为唯一事实源（§0 列已完成能力，§7 为迭代顺序），
+> CHANGELOG.md 记录每次发版内容。
 
-### v0.2.0 - 计划中
-- [ ] 配置热重载
-- [ ] Prometheus 指标端点
-- [ ] 请求重试 / 故障转移
+### 初版里程碑回颜（2026-04 计划，现均已完成）
+- [x] 配置解析（YAML）
+- [x] HTTP 服务器 + 基础认证中间件（Bearer + x-api-key 双形式）
+- [x] 模型路由（精确匹配，现扩展为加权多 upstream）
+- [x] 格式转换（OpenAI ↔ Ollama/Anthropic/Gemini，双向含流式）
+- [x] Prompt Token 计数 + 流式 Completion Token 增量计数
+- [x] 日志系统（控制台 + 文件输出，按日/按大小轮转）
+- [x] 统计持久化（JSONL，现已升级为按键聚合 + 分位数）
+- [x] 配置热重载（ArcSwap，含校验失败保留旧配置）
+- [x] 请求重试 / 故障转移（加权洗牌，指数退避）
+- [x] Anthropic Messages 与 OpenAI Responses 入站、多模态 vision、补充端点
+  （embeddings / completions / audio 透传）
+- [x] 统计仪表盘（/stats + /v1/admin/stats + tray 一键打开）、请求 ID 全链路追踪
+- [ ] Prometheus 指标端点（规划中，见 ROADMAP §4.1）
 
 ---
 
@@ -640,14 +704,30 @@ data: [DONE]
 
 3. **可观测性验收**
    - 每个请求都有控制台日志
-   - 日志同时输出到配置文件
-   - 日志按配置策略正确轮转
+   - 日志同时输出到配置文件，并按配置策略正确轮转（daily / size / never）
+   - 每个请求都有全链路 request ID（`x-request-id`），统计行可按 ID 关联日志
+   - `GET /stats` 仪表盘可实时查看各上游请求量、错误率与耗时分位数
 
 ---
 
 ## 附录 A: 依赖清单 (Cargo.toml)
 
+> 以仓库根目录 `Cargo.toml` 为准，以下为初版选型与现行核心依赖对照。
+
+| 组件 | 初版选型 | 现状 |
+|---|---|---|
+| Web 框架 | `axum` | `axum 0.7` ✅ |
+| Runtime | `tokio` | `tokio` (full features) ✅ |
+| HTTP 客户端 | `reqwest` | `reqwest 0.12`（stream/json/gzip/rustls）✅ |
+| 序列化 | `serde` + `serde_yaml` + `serde_json` | ✅ |
+| Tokenizer | `tiktoken-rs` | `tiktoken-rs 0.5`（模型对应 BPE + cl100k 回退）✅ |
+| 日志 | `tracing` 生态 | `tracing` + `tracing-subscriber`(json) + `tracing-appender` ✅ |
+| 热重载 | — | `arc-swap`（配置与 stats writer 原子切换）✅ |
+| 托盘 | — | `tray-icon` + `tao`（feature `tray`，非 Windows 可降级）✅ |
+| 恒定时间比较 | — | `subtle`（auth token 比较）✅ |
+| HTTP 正向代理 | — | 自实现 CONNECT 隧道（`hyper`）✅ |
 ```toml
+# 初版依赖清单（历史存档，现行清单见 Cargo.toml）
 [dependencies]
 axum = "0.7"
 tokio = { version = "1.0", features = ["full"] }

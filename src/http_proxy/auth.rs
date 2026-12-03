@@ -10,6 +10,7 @@ use axum::{
     response::Response,
 };
 use std::sync::Arc;
+use subtle::ConstantTimeEq;
 
 /// Proxy authentication middleware state
 #[derive(Clone)]
@@ -46,7 +47,8 @@ pub async fn proxy_auth_middleware(
     match auth_header {
         Some(header) if header.starts_with("Bearer ") => {
             let token = &header["Bearer ".len()..];
-            if token == expected_token {
+            // Constant-time comparison, same as the main auth middleware.
+            if bool::from(token.as_bytes().ct_eq(expected_token.as_bytes())) {
                 return Ok(next.run(req).await);
             }
         }

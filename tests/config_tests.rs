@@ -20,8 +20,8 @@ logging:
 
 statistics:
   enabled: true
-  file_path: "./token_stats.jsonl"
-  buffer_seconds: 1.0
+  stats_file: "./stats.jsonl"
+  aggregation_interval_secs: 60
 
 routes:
   - model_name: "llama3:8b"
@@ -31,6 +31,9 @@ routes:
     enabled: true
 "#;
     let config: Config = serde_yaml::from_str(yaml).unwrap();
+    config
+        .validate()
+        .expect("a documented, copy-pasteable config must validate");
     assert_eq!(config.server.port, 8080);
     assert_eq!(config.server.host, "0.0.0.0");
     assert_eq!(config.server.auth_token, Some("test-token".to_string()));
@@ -313,6 +316,60 @@ routes:
 }
 
 #[test]
+fn test_enabled_statistics_without_stats_file_is_rejected() {
+    let yaml = r#"
+server:
+  port: 8080
+  host: "0.0.0.0"
+
+logging:
+  level: "info"
+
+statistics:
+  enabled: true
+
+routes:
+  - model_name: "m"
+    provider_type: "openai"
+    base_url: "https://api.openai.com/v1"
+    enabled: true
+"#;
+    let config: Config = serde_yaml::from_str(yaml).unwrap();
+    let err = config
+        .validate()
+        .expect_err("statistics enabled without stats_file must be rejected");
+    assert!(
+        err.contains("stats_file"),
+        "error must name the offending field, got: {err}"
+    );
+}
+
+#[test]
+fn test_disabled_statistics_without_stats_file_is_accepted() {
+    let yaml = r#"
+server:
+  port: 8080
+  host: "0.0.0.0"
+
+logging:
+  level: "info"
+
+statistics:
+  enabled: false
+
+routes:
+  - model_name: "m"
+    provider_type: "openai"
+    base_url: "https://api.openai.com/v1"
+    enabled: true
+"#;
+    let config: Config = serde_yaml::from_str(yaml).unwrap();
+    config
+        .validate()
+        .expect("statistics disabled needs no stats_file");
+}
+
+#[test]
 fn test_weight_defaults_to_one() {
     let yaml = r#"
 server:
@@ -499,8 +556,8 @@ logging:
 
 statistics:
   enabled: true
-  file_path: "./test_stats.jsonl"
-  buffer_seconds: 2.0
+  stats_file: "./test_stats.jsonl"
+  aggregation_interval_secs: 60
 
 routes:
   - model_name: "test-model"

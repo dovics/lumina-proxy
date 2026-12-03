@@ -121,6 +121,24 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `restart_required_sections` set up front, so automation can tell a hot
   reload from a partial one without parsing the English warnings.
 
+### Fixed
+
+- **Auth tokens are compared in constant time.** Both the main auth
+  middleware and the HTTP forward proxy's `Proxy-Authorization` check used a
+  plain `==`, whose early exit leaks match length through response timing.
+  Low stakes on a local proxy, but the fix is one `subtle` call each.
+- **`statistics.enabled` without `stats_file` is rejected at load time**
+  instead of failing minutes later when the stats writer initializes.
+- **`prd.md` realigned with the implementation.** The milestone checkboxes
+  (§5), the config example (§4.4 — still showed the long-gone
+  `statistics.file_path` / `buffer_seconds`), the Rust config structs (§4.4.1),
+  the stats JSONL schema (§4.6 — one line per request, which has been an
+  aggregated row per `model+provider+upstream` since v0.3.x), and the
+  conversion tables that claimed `presence_penalty` is dropped (it maps to
+  Ollama `options.presence_penalty`) all describe what the proxy actually
+  does now. The config-struct sketch points at `src/config.rs` as the source
+  of truth.
+
 ## [0.3.1] - 2026-12-01
 
 ### Added

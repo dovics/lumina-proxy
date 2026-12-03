@@ -7,6 +7,7 @@ use axum::{
     response::Response,
 };
 use std::sync::Arc;
+use subtle::ConstantTimeEq;
 
 /// Authentication middleware that validates Bearer tokens
 /// If no auth token is configured in the config, all requests are allowed
@@ -52,8 +53,11 @@ pub async fn auth_middleware(
         return Err(StatusCode::UNAUTHORIZED);
     };
 
-    // Compare the token with the expected token
-    if auth_str == *expected_token {
+    // Compare the token in constant time. A byte-wise early-exit `==` leaks
+    // how many leading bytes matched through response timing; on a local
+    // proxy the risk is small, but the fix is one call and closes the
+    // question for good.
+    if bool::from(auth_str.as_bytes().ct_eq(expected_token.as_bytes())) {
         Ok(next.run(req).await)
     } else {
         Err(StatusCode::UNAUTHORIZED)
