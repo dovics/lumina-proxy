@@ -197,20 +197,6 @@
 
 ---
 
-## 6. 后续（v1.0 方向）— 多租户与治理
-
-现状是"单 token 全权限"：`server.auth_token` 只有一个，任何人拿到就能用所有 model。真实团队场景必然需要：
-
-1. **多 API Key**：`api_keys: [{token, name, allowed_models, rpm, monthly_token_budget}]`，`auth_middleware` 解析出身份并注入 `Extensions`。
-2. **按 key 的配额与限流**：滑动窗口 RPM/TPM + 月度 token 预算，超限返 429 + `Retry-After`。
-3. **按 key 的用量视图**：`stats.jsonl` 增加 `api_key_name` 维度，`/v1/admin/usage?key=` 聚合查询。
-4. **模型访问控制**：key 不在 `allowed_models` 内的请求直接 404（不暴露 model 存在性）。
-5. （可选）**响应缓存**：`temperature=0` + 相同 prompt 的短 TTL 缓存，省 upstream 钱。
-
-这一步会动 `Config`、`auth.rs`、`stats.rs` 三个核心模块，建议等 2.x 的可靠性/兼容性稳定后再开，并且**先写设计文档**（沿用 `docs/superpowers/specs/` 的格式）。
-
----
-
 ## 7. 建议的迭代顺序
 
 | 阶段 | 内容 | 出口标准 |
@@ -219,7 +205,6 @@
 | **S1（v0.3.0）** | §3.1 e2e 基建 → §2.1 故障转移 → §2.2 超时 → §2.3 models 并发缓存 → §2.4/2.5 | 压测无挂死；failover 有 e2e 覆盖 |
 | **S2（v0.4.0）** | §3.2 usage 规范 ✅ → §3.3 参数补齐 ✅ → §3.4 多模态 ✅ → §3.5 Anthropic 补齐 ✅ → §3.6 补充端点 ✅ | OpenAI/Anthropic 官方 SDK 直连无感 |
 | **S3（v0.5.0）** | §4.1 metrics → §4.3 request id ✅ → §4.5/4.6 热重载与日志诚实性 → §5 分发 | Grafana 面板可查；ARM 有产物 |
-| **S4（v1.0）** | §6 多租户（先设计文档） | 设计评审通过后再拆实现 |
 
 ---
 
