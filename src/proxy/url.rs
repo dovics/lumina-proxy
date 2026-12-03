@@ -190,6 +190,7 @@ mod tests {
             api_key: Some("k".to_string()),
             use_native_responses: false,
             weight: 1,
+            reasoning_effort_override: None,
             enabled: true,
         }
     }

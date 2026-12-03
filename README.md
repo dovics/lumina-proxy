@@ -206,6 +206,31 @@ routes:
     enabled: true
 ```
 
+### Reasoning Effort Override
+
+Reasoning gateways disagree on the `reasoning_effort` vocabulary: OpenAI's
+official tiers are `low/medium/high`, while some gateways (e.g. the DeepSeek
+V4.1 gateway) only accept `low/high/xhigh/max` and reject `medium` with a 400.
+A route can carry a rewrite map instead of the proxy hardcoding one dialect:
+
+```yaml
+routes:
+  - model_name: "deepseek-insightst"
+    provider_type: "openai-compatible"
+    url: "https://ds-prod.insightst.com/v1/chat/completions"
+    reasoning_effort_override:
+      medium: "high"   # the value a request carries → the value the upstream speaks
+    enabled: true
+```
+
+- Keys and values are free-form strings — the proxy does not validate against
+  any fixed tier list, since the valid set is an upstream dialect.
+- Requests whose value is **not** listed pass through untouched.
+- A request without `reasoning_effort` is never given one: the override
+  rewrites, it does not inject.
+- The map follows the route, so during failover each upstream candidate uses
+  its own map.
+
 ## API Endpoints
 
 ### Proxy Endpoints

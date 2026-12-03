@@ -71,6 +71,7 @@ mod tests {
             api_key: api_key.map(|k| k.to_string()),
             use_native_responses: false,
             weight: 1,
+            reasoning_effort_override: None,
             enabled: true,
         }
     }

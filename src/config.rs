@@ -333,11 +333,31 @@ pub struct RouteConfig {
     /// Defaults to 1; must be >= 1 (use `enabled: false` to drain an upstream).
     #[serde(default = "default_weight")]
     pub weight: u32,
+    /// Per-route rewrite table for `reasoning_effort` values: the key is the
+    /// value a request carries, the value is what is sent upstream instead.
+    /// Reasoning gateways disagree on the effort vocabulary (OpenAI's official
+    /// tiers are low/medium/high; the DeepSeek V4.1 gateway only accepts
+    /// low/high/xhigh/max), and the proxy should not hardcode one dialect.
+    /// Values not listed in the map pass through untouched, and a request
+    /// without `reasoning_effort` is never given one — this rewrites, it does
+    /// not inject.
+    #[serde(default)]
+    pub reasoning_effort_override: Option<std::collections::HashMap<String, String>>,
     /// Whether this route is enabled
     pub enabled: bool,
 }
 
 impl RouteConfig {
+    /// The value to send upstream instead of `effort`, per this route's
+    /// `reasoning_effort_override` map. `None` when no rewrite applies: the
+    /// route has no map, or `effort` is not listed in it.
+    pub fn override_reasoning_effort(&self, effort: &str) -> Option<&str> {
+        self.reasoning_effort_override
+            .as_ref()
+            .and_then(|map| map.get(effort))
+            .map(String::as_str)
+    }
+
     /// Get the effective upstream model name - returns upstream_model if set and non-empty, otherwise model_name
     pub fn upstream_model(&self) -> &str {
         self.upstream_model

@@ -82,6 +82,7 @@ async fn attempt_streaming(
     let mut streaming_req = req.clone();
     streaming_req.stream = Some(true);
     streaming_req.model = route.upstream_model().to_string();
+    crate::proxy::reasoning_override::apply_reasoning_effort_override(&mut streaming_req, route);
 
     let prompt_tokens = count_prompt_tokens(&streaming_req);
 

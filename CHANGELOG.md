@@ -8,6 +8,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Per-route `reasoning_effort_override`: a map for effort dialects.**
+  Reasoning gateways disagree on the `reasoning_effort` vocabulary — OpenAI's
+  official tiers are `low/medium/high`, but the DeepSeek V4.1 gateway only
+  accepts `low/high/xhigh/max` and 400s on `medium`, which is exactly what
+  `/v1/messages` sends for every Claude Code thinking request. A route can now
+  carry a rewrite map (`reasoning_effort_override: { medium: "high" }`);
+  listed values are replaced before the request is serialized, unlisted values
+  pass through untouched, and requests without the field are never injected
+  with one. The map is applied once on the internal request, so it covers
+  streaming, non-streaming, the provider conversions and the native Responses
+  passthrough, and it follows each failover candidate's own map. Keys/values
+  are free-form strings — no tier whitelist, since the valid set is an
+  upstream dialect.
+
 - **Distribution: multi-arch Docker images, ARM Linux install, hardened
   systemd units, `--check` self-test.** Docker images are now published to
   `ghcr.io/dovics/lumina-proxy` (amd64 + arm64, one manifest) on every

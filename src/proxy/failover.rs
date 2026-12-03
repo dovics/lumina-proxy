@@ -266,6 +266,7 @@ mod tests {
             api_key: None,
             use_native_responses: false,
             weight,
+            reasoning_effort_override: None,
             enabled: true,
         }
     }

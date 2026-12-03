@@ -276,6 +276,11 @@ pub async fn responses_handler(
         } else {
             body_str.to_string()
         };
+        // Route-level reasoning_effort dialect mapping, applied to the raw JSON
+        // so the native Responses passthrough honours the same per-route
+        // override as the chat-completions paths.
+        let request_body =
+            crate::proxy::reasoning_override::apply_to_raw_json(&request_body, route);
 
         let request_builder = crate::proxy::auth_headers::apply_auth(
             state.client.post(&backend_url),

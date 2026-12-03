@@ -664,3 +664,70 @@ routes:
     assert!(!proxy.is_port_allowed(22));
     assert!(!proxy.is_port_allowed(3306));
 }
+
+// =============================================================================
+// reasoning_effort_override: per-route effort dialect mapping
+// =============================================================================
+
+#[test]
+fn test_reasoning_effort_override_parses_as_a_map() {
+    let yaml = r#"
+server:
+  port: 8080
+  host: "127.0.0.1"
+
+logging:
+  level: "info"
+  console: false
+
+statistics:
+  enabled: false
+
+routes:
+  - model_name: "deepseek-insightst"
+    provider_type: "openai-compatible"
+    url: "https://ds-prod.insightst.com/v1/chat/completions"
+    reasoning_effort_override:
+      medium: "high"
+      low: "xhigh"
+    enabled: true
+"#;
+    let config: Config = serde_yaml::from_str(yaml).unwrap();
+    config
+        .validate()
+        .expect("the documented override config must validate");
+
+    let route = &config.routes[0];
+    let map = route.reasoning_effort_override.as_ref().unwrap();
+    assert_eq!(map.get("medium").map(String::as_str), Some("high"));
+    assert_eq!(map.get("low").map(String::as_str), Some("xhigh"));
+
+    // The lookup helper: listed values map, unlisted values do not.
+    assert_eq!(route.override_reasoning_effort("medium"), Some("high"));
+    assert_eq!(route.override_reasoning_effort("high"), None);
+}
+
+#[test]
+fn test_reasoning_effort_override_is_optional() {
+    let yaml = r#"
+server:
+  port: 8080
+  host: "127.0.0.1"
+
+logging:
+  level: "info"
+  console: false
+
+statistics:
+  enabled: false
+
+routes:
+  - model_name: "m"
+    provider_type: "openai-compatible"
+    url: "https://upstream.example.com/v1/chat/completions"
+    enabled: true
+"#;
+    let config: Config = serde_yaml::from_str(yaml).unwrap();
+    assert!(config.routes[0].reasoning_effort_override.is_none());
+    assert_eq!(config.routes[0].override_reasoning_effort("medium"), None);
+}

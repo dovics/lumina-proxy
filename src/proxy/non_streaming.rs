@@ -57,6 +57,7 @@ async fn attempt_non_streaming(
     let mut outgoing_req = req;
     let upstream_model = route.upstream_model().to_string();
     outgoing_req.model = upstream_model;
+    crate::proxy::reasoning_override::apply_reasoning_effort_override(&mut outgoing_req, route);
 
     let prompt_tokens = count_prompt_tokens(&outgoing_req);
 

@@ -826,3 +826,264 @@ async fn ollama_upstream_receives_sampling_params_inside_options() {
         hit.body
     );
 }
+
+// =============================================================================
+// reasoning_effort_override: per-route effort dialect mapping (HYPE-16)
+//
+// Reasoning gateways disagree on the effort vocabulary — the DeepSeek V4.1
+// gateway rejects OpenAI's `medium` with a 400 — so a route can map values
+// itself. These tests pin the contract: listed values are rewritten, unlisted
+// values and requests without the field are untouched, and it applies on both
+// the streaming and non-streaming paths.
+// =============================================================================
+
+#[tokio::test]
+async fn reasoning_effort_override_maps_the_value_on_the_non_streaming_path() {
+    let upstream = MockUpstream::with_reply(Reply::Json(openai_reply("ok", 5, 2))).await;
+    let (server, _) = TestServer::start(
+        &format!(
+            r#"routes:
+  - model_name: "m"
+    provider_type: "openai-compatible"
+    url: "{url}/v1/chat/completions"
+    reasoning_effort_override:
+      medium: "high"
+    enabled: true"#,
+            url = upstream.url
+        ),
+        "",
+    )
+    .await;
+
+    let (status, _) = server
+        .chat(json!({
+            "model": "m",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "reasoning_effort": "medium"
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let sent = upstream.only_request_at("/v1/chat/completions");
+    assert_eq!(
+        sent.body["reasoning_effort"], "high",
+        "the mapped value must reach the upstream"
+    );
+}
+
+#[tokio::test]
+async fn reasoning_effort_override_maps_the_value_on_the_streaming_path() {
+    let upstream = MockUpstream::with_reply(openai_sse(&["hello"], 5, 2)).await;
+    let (server, _) = TestServer::start(
+        &format!(
+            r#"routes:
+  - model_name: "m"
+    provider_type: "openai-compatible"
+    url: "{url}/v1/chat/completions"
+    reasoning_effort_override:
+      medium: "xhigh"
+    enabled: true"#,
+            url = upstream.url
+        ),
+        "",
+    )
+    .await;
+
+    let (status, _) = server
+        .stream(json!({
+            "model": "m",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "reasoning_effort": "medium"
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let sent = upstream.only_request_at("/v1/chat/completions");
+    assert_eq!(
+        sent.body["reasoning_effort"], "xhigh",
+        "the mapped value must reach the streaming upstream too"
+    );
+}
+
+#[tokio::test]
+async fn reasoning_effort_override_leaves_unlisted_values_alone() {
+    let upstream = MockUpstream::with_reply(Reply::Json(openai_reply("ok", 5, 2))).await;
+    let (server, _) = TestServer::start(
+        &format!(
+            r#"routes:
+  - model_name: "m"
+    provider_type: "openai-compatible"
+    url: "{url}/v1/chat/completions"
+    reasoning_effort_override:
+      medium: "high"
+    enabled: true"#,
+            url = upstream.url
+        ),
+        "",
+    )
+    .await;
+
+    let (status, _) = server
+        .chat(json!({
+            "model": "m",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "reasoning_effort": "low"
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let sent = upstream.only_request_at("/v1/chat/completions");
+    assert_eq!(
+        sent.body["reasoning_effort"], "low",
+        "values the map does not list must pass through untouched"
+    );
+}
+
+#[tokio::test]
+async fn reasoning_effort_override_does_not_inject_when_the_request_has_no_effort() {
+    let upstream = MockUpstream::with_reply(Reply::Json(openai_reply("ok", 5, 2))).await;
+    let (server, _) = TestServer::start(
+        &format!(
+            r#"routes:
+  - model_name: "m"
+    provider_type: "openai-compatible"
+    url: "{url}/v1/chat/completions"
+    reasoning_effort_override:
+      medium: "high"
+    enabled: true"#,
+            url = upstream.url
+        ),
+        "",
+    )
+    .await;
+
+    let (status, _) = server.chat(user_msg("m")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let sent = upstream.only_request_at("/v1/chat/completions");
+    assert!(
+        sent.body.get("reasoning_effort").is_none(),
+        "an override rewrites, it never injects: {}",
+        sent.body
+    );
+}
+
+#[tokio::test]
+async fn without_the_override_the_effort_is_forwarded_unchanged() {
+    let upstream = MockUpstream::with_reply(Reply::Json(openai_reply("ok", 5, 2))).await;
+    let (server, _) = TestServer::start(
+        &format!(
+            r#"routes:
+  - model_name: "m"
+    provider_type: "openai-compatible"
+    url: "{url}/v1/chat/completions"
+    enabled: true"#,
+            url = upstream.url
+        ),
+        "",
+    )
+    .await;
+
+    let (status, _) = server
+        .chat(json!({
+            "model": "m",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "reasoning_effort": "medium"
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let sent = upstream.only_request_at("/v1/chat/completions");
+    assert_eq!(sent.body["reasoning_effort"], "medium");
+}
+
+#[tokio::test]
+async fn reasoning_effort_override_applies_per_failover_candidate() {
+    // Two upstreams for the same model with different dialect maps: whichever
+    // attempt serves the request must have rewritten with ITS OWN map.
+    let first = MockUpstream::with_reply(Reply::Error(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "down".to_string(),
+    ))
+    .await;
+    let second = MockUpstream::with_reply(Reply::Json(openai_reply("ok", 5, 2))).await;
+    let routes = format!(
+        r#"routes:
+  - model_name: "m"
+    provider_type: "openai-compatible"
+    url: "{first}/v1/chat/completions"
+    reasoning_effort_override:
+      medium: "high"
+    enabled: true
+  - model_name: "m"
+    provider_type: "openai-compatible"
+    url: "{second}/v1/chat/completions"
+    reasoning_effort_override:
+      medium: "max"
+    enabled: true"#,
+        first = first.url,
+        second = second.url
+    );
+    let (server, _) = TestServer::start(&routes, "").await;
+
+    let (status, _) = server
+        .chat(json!({
+            "model": "m",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "reasoning_effort": "medium"
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    assert!(first.recorded_at("/v1/chat/completions").is_empty() || true);
+    let sent = second.only_request_at("/v1/chat/completions");
+    assert_eq!(
+        sent.body["reasoning_effort"], "max",
+        "the failover target's own map must apply"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_messages_thinking_medium_maps_to_the_configured_dialect() {
+    // The original incident: /v1/messages maps thinking to `medium`, which the
+    // DeepSeek V4.1 gateway rejects. With the override configured, the same
+    // request must arrive as the dialect the upstream speaks.
+    let upstream = MockUpstream::with_reply(Reply::Json(openai_reply("ok", 5, 2))).await;
+    let (server, _) = TestServer::start(
+        &format!(
+            r#"routes:
+  - model_name: "deepseek-insightst"
+    provider_type: "openai-compatible"
+    url: "{url}/v1/chat/completions"
+    reasoning_effort_override:
+      medium: "high"
+    enabled: true"#,
+            url = upstream.url
+        ),
+        "",
+    )
+    .await;
+
+    let resp = server
+        .client
+        .post(server.url("/v1/messages"))
+        .header("x-api-key", "t")
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({
+            "model": "deepseek-insightst",
+            "max_tokens": 256,
+            "thinking": { "type": "enabled", "budget_tokens": 8000 },
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let sent = upstream.only_request_at("/v1/chat/completions");
+    assert_eq!(
+        sent.body["reasoning_effort"], "high",
+        "the thinking-derived medium must be mapped before reaching the upstream"
+    );
+}

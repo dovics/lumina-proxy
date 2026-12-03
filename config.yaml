@@ -146,3 +146,15 @@ routes:
   #   api_key: "sk-xxxx"
   #   weight: 1
   #   enabled: true
+
+  # reasoning_effort_override（可选）：reasoning_effort 方言映射表。
+  # 各家 reasoning 网关的 effort 词表不一致（OpenAI 官方档位是 low/medium/high，
+  # DeepSeek V4.1 网关只接受 low/high/xhigh/max，收到 medium 直接 400）。
+  # key 是请求中的值，value 是实际发往上游的值；未列出的值原样透传，
+  # 请求本身不带 reasoning_effort 时不会注入——只做映射，不做添加。
+  # - model_name: "deepseek-insightst"
+  #   provider_type: "openai-compatible"
+  #   url: "https://ds-prod.insightst.com/v1/chat/completions"
+  #   reasoning_effort_override:
+  #     medium: "high"   # /v1/messages 把 Anthropic thinking 映射为 medium，此处改写为 high
+  #   enabled: true

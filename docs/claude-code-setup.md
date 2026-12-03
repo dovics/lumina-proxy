@@ -64,4 +64,19 @@ claude -p "Reply with exactly: OK"
 - 上游 `api_key` 写在 `~/.config/lumina/config.yaml`（仓库里的 `config.yaml` 只放占位符），不要提交真实密钥。
 - 上游模型带思维链（如 GLM-5.3-Flash）：`max_tokens` 太小会被思考吃光、正文为空，
   Claude Code 侧保持 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` ≥ 16384 即可。
+- DeepSeek V4.1 网关对 `reasoning_effort` 只接受 `low/high/xhigh/max`，收到 OpenAI
+  标准档位 `medium` 会直接 400。`/v1/messages` 把 Claude Code 的 thinking 请求映射为
+  `medium`，因此 DeepSeek 系 route 需要配置 `reasoning_effort_override: { medium: "high" }`：
+
+  ```yaml
+  routes:
+    - model_name: "deepseek-insightst"
+      provider_type: "openai-compatible"
+      url: "https://ds-prod.insightst.com/v1/chat/completions"
+      reasoning_effort_override:
+        medium: "high"
+      enabled: true
+  ```
+
+  配置后热加载即可生效（`POST /v1/admin/reload-config`）。
 - 换二进制后需 `systemctl --user restart lumina`；仅改 routes 可 `POST /v1/admin/reload-config` 热加载。
