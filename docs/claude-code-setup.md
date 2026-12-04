@@ -79,4 +79,29 @@ claude -p "Reply with exactly: OK"
   ```
 
   配置后热加载即可生效（`POST /v1/admin/reload-config`）。
+- **截图类工具 + text-only 模型**：Claude Code 里截图、Read 图片、MCP 工具返回的
+  图会以 `tool_result` 内嵌 image 块在下一轮回传。默认 `prefer_promote` 会把图
+  提升为紧随 tool 消息的 user 消息发给上游——vision 模型能真正看到图；text-only
+  模型则必须声明 `vision: false`，首次请求即占位成功，零试错：
+
+  ```yaml
+  routes:
+    - model_name: "glm-insightst"
+      provider_type: "openai-compatible"
+      url: "https://example.com/v1/chat/completions"
+      vision: false                        # text-only 模型务必声明；vision 模型可省略
+      # tool_image_fallback: "prefer_promote"  # 默认值，可显式写出
+      enabled: true
+  ```
+
+  - 缺省（`prefer_promote`）：图提升为紧随 tool 消息的 user 消息；上游是否真能收图
+    由 `vision` 声明或出站 wire 形态判定。响应头带
+    `X-Lumina-Dropped-Params: tool_result.image->user`。
+  - `vision: false`：图替换为 `[image omitted: ...]` 占位文本放进 tool 消息，模型知道
+    有图被省略及原因；响应头带 `...->placeholder`。
+  - `tool_image_fallback: "placeholder"`：与 `vision: false` 同效的显式写法（占位转发）。
+  - `tool_image_fallback: "reject"`：422，整条对话断掉（旧行为的显式写法）。
+  - 未声明 `vision` 的 text-only openai-compatible 上游会收到提升的图，可能 400 或
+    静默忽略——这类 route 请显式声明 `vision: false`。
+  改完热加载即可（`POST /v1/admin/reload-config`）。
 - 换二进制后需 `systemctl --user restart lumina`；仅改 routes 可 `POST /v1/admin/reload-config` 热加载。

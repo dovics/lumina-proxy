@@ -58,6 +58,11 @@ async fn attempt_non_streaming(
     let upstream_model = route.upstream_model().to_string();
     outgoing_req.model = upstream_model;
     crate::proxy::reasoning_override::apply_reasoning_effort_override(&mut outgoing_req, route);
+    // Tool-result image policy for THIS attempt: demote promoted/inline images
+    // to placeholders when this route's provider cannot express them. Runs
+    // before token counting so the estimate reflects what is actually sent.
+    crate::proxy::tool_image::apply_tool_image_fallback(&mut outgoing_req, route)
+        .map_err(AttemptFailure::unsupported)?;
 
     let prompt_tokens = count_prompt_tokens(&outgoing_req);
 
@@ -69,7 +74,7 @@ async fn attempt_non_streaming(
     let request_builder = request_builder.header("Content-Type", "application/json");
 
     let body = match route.provider_type {
-        ProviderType::Ollama => convert_openai_to_ollama(&outgoing_req)
+        ProviderType::Ollama => convert_openai_to_ollama(&outgoing_req, route.tool_image_fallback)
             .map_err(AttemptFailure::unsupported)
             .and_then(|outgoing| {
                 serde_json::to_vec(&outgoing).map_err(|e| {
@@ -77,18 +82,20 @@ async fn attempt_non_streaming(
                 })
             }),
 
-        ProviderType::Anthropic => convert_openai_to_anthropic(&outgoing_req)
-            .map_err(AttemptFailure::unsupported)
-            .and_then(|outgoing| {
-                serde_json::to_vec(&outgoing).map_err(|e| {
-                    AttemptFailure::Malformed(format!(
-                        "Failed to serialize Anthropic request: {}",
-                        e
-                    ))
+        ProviderType::Anthropic => {
+            convert_openai_to_anthropic(&outgoing_req, route.tool_image_fallback)
+                .map_err(AttemptFailure::unsupported)
+                .and_then(|outgoing| {
+                    serde_json::to_vec(&outgoing).map_err(|e| {
+                        AttemptFailure::Malformed(format!(
+                            "Failed to serialize Anthropic request: {}",
+                            e
+                        ))
+                    })
                 })
-            }),
+        }
 
-        ProviderType::Gemini => convert_openai_to_gemini(&outgoing_req)
+        ProviderType::Gemini => convert_openai_to_gemini(&outgoing_req, route.tool_image_fallback)
             .map_err(AttemptFailure::unsupported)
             .and_then(|outgoing| {
                 serde_json::to_vec(&outgoing).map_err(|e| {

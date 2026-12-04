@@ -267,6 +267,8 @@ mod tests {
             use_native_responses: false,
             weight,
             reasoning_effort_override: None,
+            tool_image_fallback: crate::config::ToolImageFallback::default(),
+            vision: Default::default(),
             enabled: true,
         }
     }

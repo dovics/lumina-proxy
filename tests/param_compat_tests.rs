@@ -75,7 +75,7 @@ fn no_limit_configured_yields_none() {
 fn ollama_receives_num_predict() {
     let mut req = base_req();
     req.max_completion_tokens = Some(2048);
-    let out = convert_openai_to_ollama(&req).unwrap();
+    let out = convert_openai_to_ollama(&req, Default::default()).unwrap();
     // Ollama reads `options.num_predict`; a top-level field is ignored.
     assert_eq!(out.options.as_ref().unwrap().num_predict, Some(2048));
 }
@@ -84,14 +84,14 @@ fn ollama_receives_num_predict() {
 fn anthropic_receives_max_tokens() {
     let mut req = base_req();
     req.max_completion_tokens = Some(2048);
-    let out = convert_openai_to_anthropic(&req).unwrap();
+    let out = convert_openai_to_anthropic(&req, Default::default()).unwrap();
     assert_eq!(out.max_tokens, 2048);
 }
 
 #[test]
 fn anthropic_still_defaults_when_absent() {
     // Anthropic requires the field, so the proxy must supply one.
-    let out = convert_openai_to_anthropic(&base_req()).unwrap();
+    let out = convert_openai_to_anthropic(&base_req(), Default::default()).unwrap();
     assert_eq!(out.max_tokens, 4096);
 }
 
@@ -99,7 +99,7 @@ fn anthropic_still_defaults_when_absent() {
 fn gemini_receives_max_output_tokens() {
     let mut req = base_req();
     req.max_completion_tokens = Some(2048);
-    let out = convert_openai_to_gemini(&req).unwrap();
+    let out = convert_openai_to_gemini(&req, Default::default()).unwrap();
     let cfg = out.generation_config.expect("generation config must exist");
     assert_eq!(cfg.max_output_tokens, Some(2048));
 }
@@ -110,7 +110,7 @@ fn gemini_emits_the_limit_even_when_nothing_else_is_set() {
     // present, so a request that set nothing but the limit lost it entirely.
     let mut req = base_req();
     req.max_completion_tokens = Some(777);
-    let out = convert_openai_to_gemini(&req).unwrap();
+    let out = convert_openai_to_gemini(&req, Default::default()).unwrap();
     assert_eq!(
         out.generation_config.and_then(|c| c.max_output_tokens),
         Some(777)

@@ -147,6 +147,23 @@ routes:
   #   weight: 1
   #   enabled: true
 
+  # tool_image_fallback（可选）：tool_result 内嵌图片的处理策略。
+  # Claude Code 走 /v1/messages 时，截图类工具返回的图片会以 tool_result 内嵌
+  # image 块回传。默认 prefer_promote：图片提升为紧随 tool 消息之后的 user 消息，
+  # vision 上游能真正收到图（响应带 X-Lumina-Dropped-Params: tool_result.image->user）。
+  # 可选值：
+  #   缺省 / "prefer_promote"    —— 图片提升为紧随的 user 消息（默认）
+  #   "placeholder"              —— 图片替换为占位文本继续转发（对话不断；
+  #                                 响应带 X-Lumina-Dropped-Params: tool_result.image->placeholder）
+  #   "reject"                   —— 422 显式拒绝（旧行为的显式写法）
+  # vision（可选）：该 route 模型是否能看图。text-only 模型务必声明 vision: false，
+  # 否则提升的图会原样发给上游，可能 400 或被静默忽略；声明后首次请求即占位成功，零试错。
+  # - model_name: "glm-insightst"
+  #   provider_type: "openai-compatible"
+  #   url: "https://example.com/v1/chat/completions"
+  #   vision: false                        # text-only 模型声明后截图请求直接占位成功
+  #   enabled: true
+
   # reasoning_effort_override（可选）：reasoning_effort 方言映射表。
   # 各家 reasoning 网关的 effort 词表不一致（OpenAI 官方档位是 low/medium/high，
   # DeepSeek V4.1 网关只接受 low/high/xhigh/max，收到 medium 直接 400）。

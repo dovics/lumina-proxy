@@ -1,5 +1,6 @@
 //! Format conversion functions between OpenAI standard and provider-native formats
 
+use crate::config::ToolImageFallback;
 use crate::types::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -7,10 +8,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 // Vision / multi-modal content helpers
 // =============================================================================
 
+/// Text replacing an image that a tool result carried but the target provider
+/// cannot express. English by design: it must be readable by the model, which
+/// is exactly what makes a downgrade visible rather than silent.
+pub const TOOL_IMAGE_PLACEHOLDER: &str =
+    "[image omitted: an image was returned by the tool, but this model cannot view images]";
+
 /// An image as the OpenAI-facing request described it, normalized across the
 /// two shapes clients actually send.
 #[derive(Debug, Clone, PartialEq)]
-enum VisionImage {
+pub(crate) enum VisionImage {
     /// A URL the upstream should fetch (often a `data:` URI carrying base64).
     Url(String),
     /// Base64 media plus its MIME type (Anthropic's native shape).
@@ -18,7 +25,7 @@ enum VisionImage {
 }
 
 /// Pull the image out of one inbound OpenAI `image_url` part.
-fn openai_image_from_part(part: &serde_json::Value) -> Result<VisionImage, ProxyError> {
+pub(crate) fn openai_image_from_part(part: &serde_json::Value) -> Result<VisionImage, ProxyError> {
     let url = part
         .pointer("/image_url/url")
         .and_then(|u| u.as_str())
@@ -137,26 +144,65 @@ fn message_text_and_images(
 ///
 /// Images ride along as base64 in the message's `images` array — Ollama's chat
 /// API accepts them for vision models and ignores nothing silently: a part
-/// this function cannot express returns `Err` instead of vanishing.
-pub fn convert_openai_to_ollama(req: &OpenAIChatRequest) -> Result<OllamaChatRequest, ProxyError> {
+/// this function cannot express returns `Err` instead of vanishing. Images in
+/// tool messages are handled per `fallback` (placeholder inlined into the
+/// text; promote has nothing to promote *into*, so it degrades to the same
+/// placeholder), because Ollama's tool messages are plain text too.
+pub fn convert_openai_to_ollama(
+    req: &OpenAIChatRequest,
+    fallback: ToolImageFallback,
+) -> Result<OllamaChatRequest, ProxyError> {
     let mut messages = Vec::with_capacity(req.messages.len());
     for m in &req.messages {
         let (content, images) = message_text_and_images(m.content.as_ref())?;
         let mut message = OllamaMessage::text(m.role.clone(), content);
-        message.images = images
-            .into_iter()
-            .map(|img| match img {
-                // Ollama reads images as base64 only. An http(s) URL would have
-                // to be fetched here — a proxy must not make outbound fetches
-                // the caller never asked for, so a plain URL is an explicit
-                // error instead.
-                VisionImage::Url(u) => Err(ProxyError::UnsupportedContent(format!(
-                    "Ollama accepts only base64 images; cannot forward image URL {:.120}",
-                    u
-                ))),
-                VisionImage::Base64 { data, .. } => Ok(data),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        if m.role == "tool" && !images.is_empty() {
+            // Tool results are plain text here; images ride per the route's
+            // fallback policy.
+            match fallback {
+                ToolImageFallback::Reject => {
+                    return Err(ProxyError::UnsupportedContent(
+                        "tool result carries image content; Ollama tool messages are text-only (set route tool_image_fallback to placeholder or prefer_promote to forward it)"
+                            .to_string(),
+                    ));
+                }
+                ToolImageFallback::Placeholder | ToolImageFallback::PreferPromote => {
+                    for _ in &images {
+                        tracing::info!(
+                            tool_use_id = %m.tool_call_id.clone().unwrap_or_default(),
+                            "tool message image(s) replaced with placeholder text (route tool_image_fallback)"
+                        );
+                    }
+                    let mut lines = message.images.len();
+                    let _ = &mut lines;
+                    message.content = if message.content.is_empty() {
+                        TOOL_IMAGE_PLACEHOLDER.repeat(images.len())
+                    } else {
+                        let mut c = message.content.clone();
+                        for _ in &images {
+                            c.push('\n');
+                            c.push_str(TOOL_IMAGE_PLACEHOLDER);
+                        }
+                        c
+                    };
+                }
+            }
+        } else {
+            message.images = images
+                .into_iter()
+                .map(|img| match img {
+                    // Ollama reads images as base64 only. An http(s) URL would have
+                    // to be fetched here — a proxy must not make outbound fetches
+                    // the caller never asked for, so a plain URL is an explicit
+                    // error instead.
+                    VisionImage::Url(u) => Err(ProxyError::UnsupportedContent(format!(
+                        "Ollama accepts only base64 images; cannot forward image URL {:.120}",
+                        u
+                    ))),
+                    VisionImage::Base64 { data, .. } => Ok(data),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+        }
         messages.push(message);
     }
 
@@ -280,11 +326,19 @@ pub fn convert_ollama_stream_chunk_to_openai(
 /// blocks and `tool` role messages become `tool_result` blocks — because a
 /// multi-turn tool conversation sent to an Anthropic upstream loses every
 /// tool call otherwise: the upstream answers as if no tool had ever run.
+///
+/// Tool messages carrying images (from an OpenAI-style client, or lifted
+/// through by an earlier conversion) are handled per `fallback`: rejected,
+/// replaced by a placeholder line inside the `tool_result`, or promoted to a
+/// user-carried `image` block right after the `tool_result` (Anthropic's only
+/// legal home for them). Promoted images are always re-encoded as base64
+/// blocks, so a URL that Anthropic cannot fetch is still a rejection.
 pub fn convert_openai_to_anthropic(
     req: &OpenAIChatRequest,
+    fallback: ToolImageFallback,
 ) -> Result<AnthropicChatRequest, ProxyError> {
     let mut system: Option<AnthropicSystemPrompt> = None;
-    let mut messages = Vec::new();
+    let mut messages: Vec<AnthropicMessage> = Vec::new();
 
     // Extract system message to top-level system field as required by Anthropic API
     for msg in &req.messages {
@@ -336,25 +390,159 @@ pub fn convert_openai_to_anthropic(
 
             if msg.role == "tool" {
                 // A tool result follows its assistant tool_use; Anthropic wants
-                // it as a user-carried `tool_result` block.
+                // it as a user-carried `tool_result` block. Images have no
+                // place inside `tool_result` content: they are rejected,
+                // replaced by a placeholder line, or promoted to image blocks
+                // in the same user message, per the route's
+                // `tool_image_fallback`.
                 let (text, images) = message_text_and_images(msg.content.as_ref())?;
-                if !images.is_empty() {
-                    return Err(ProxyError::UnsupportedContent(
-                        "tool result carries image content; Anthropic tool_result blocks are text-only"
-                            .to_string(),
-                    ));
+                let tool_use_id = msg.tool_call_id.clone().unwrap_or_default();
+                let mut promoted_blocks: Vec<serde_json::Value> = Vec::new();
+                match fallback {
+                    ToolImageFallback::Reject => {
+                        if !images.is_empty() {
+                            return Err(ProxyError::UnsupportedContent(
+                                "tool result carries image content; Anthropic tool_result blocks are text-only (set route tool_image_fallback to placeholder or prefer_promote to forward it)"
+                                    .to_string(),
+                            ));
+                        }
+                        blocks.push(serde_json::json!({
+                            "type": "tool_result",
+                            "tool_use_id": tool_use_id,
+                            "content": text
+                        }));
+                    }
+                    ToolImageFallback::Placeholder => {
+                        if !images.is_empty() {
+                            tracing::info!(
+                                tool_use_id = %tool_use_id,
+                                images = images.len(),
+                                "tool message image(s) replaced with placeholder text (route tool_image_fallback: placeholder)"
+                            );
+                            let mut content_texts = Vec::with_capacity(images.len() + 1);
+                            if !text.is_empty() {
+                                content_texts
+                                    .push(serde_json::json!({ "type": "text", "text": text }));
+                            }
+                            for _ in &images {
+                                content_texts.push(serde_json::json!({
+                                    "type": "text",
+                                    "text": TOOL_IMAGE_PLACEHOLDER
+                                }));
+                            }
+                            blocks.push(serde_json::json!({
+                                "type": "tool_result",
+                                "tool_use_id": tool_use_id,
+                                "content": content_texts
+                            }));
+                        } else {
+                            blocks.push(serde_json::json!({
+                                "type": "tool_result",
+                                "tool_use_id": tool_use_id,
+                                "content": text
+                            }));
+                        }
+                    }
+                    ToolImageFallback::PreferPromote => {
+                        blocks.push(serde_json::json!({
+                            "type": "tool_result",
+                            "tool_use_id": tool_use_id,
+                            "content": text
+                        }));
+                        for image in &images {
+                            // The promoted `image` blocks ride the same user
+                            // message right after the `tool_result` —
+                            // Anthropic's legal shape for tool-produced
+                            // images. A URL image has no representation on
+                            // that wire: the promote policy's point is
+                            // keeping the conversation alive, so it degrades
+                            // to the placeholder instead of 422ing.
+                            match anthropic_image_block(image) {
+                                Ok(block) => promoted_blocks.push(block),
+                                Err(_) => promoted_blocks.push(serde_json::json!({
+                                    "type": "text",
+                                    "text": TOOL_IMAGE_PLACEHOLDER
+                                })),
+                            }
+                        }
+                        blocks.extend(promoted_blocks);
+                    }
                 }
-                blocks.push(serde_json::json!({
-                    "type": "tool_result",
-                    "tool_use_id": msg.tool_call_id.clone().unwrap_or_default(),
-                    "content": text
-                }));
             } else {
+                // A lift-marker user message (promoted tool_result images
+                // preserved by the inbound conversion) merges into the
+                // preceding user message that carries the `tool_result`:
+                // Anthropic requires tool_result blocks to start the message
+                // they sit in, and the images belong to that result.
+                let is_lift_marker = msg.role == "user"
+                    && msg.content.as_ref().is_some_and(|c| {
+                        c.as_string()
+                            .contains(crate::proxy::tool_image::LIFT_MARKER_PREFIX)
+                    });
+                if is_lift_marker {
+                    let (text, images) = message_text_and_images(msg.content.as_ref())?;
+                    let marker_text = text
+                        .split(crate::proxy::tool_image::LIFT_MARKER_PREFIX)
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if let Some(last) = messages.last_mut()
+                        && last.role == "user"
+                    {
+                        let mut blocks = match std::mem::take(&mut last.content) {
+                            AnthropicMessageContent::Blocks(blocks) => blocks,
+                            AnthropicMessageContent::Text(s) => {
+                                vec![serde_json::json!({ "type": "text", "text": s })]
+                            }
+                        };
+                        if !marker_text.is_empty() {
+                            blocks.push(serde_json::json!({
+                                "type": "text",
+                                "text": marker_text
+                            }));
+                        }
+                        for image in images {
+                            // Anthropic's wire cannot take URL images; under a
+                            // degrading policy the image becomes the
+                            // placeholder line (the lift's purpose — keeping
+                            // the conversation alive — beats failing the whole
+                            // request), while a `reject` route keeps the
+                            // explicit error.
+                            match anthropic_image_block(&image) {
+                                Ok(block) => blocks.push(block),
+                                Err(e) if fallback == ToolImageFallback::Reject => return Err(e),
+                                Err(_) => blocks.push(serde_json::json!({
+                                    "type": "text",
+                                    "text": TOOL_IMAGE_PLACEHOLDER
+                                })),
+                            }
+                        }
+                        last.content = AnthropicMessageContent::Blocks(blocks);
+                        continue;
+                    }
+                    // No preceding user message (defensive): degrade to a
+                    // plain text note rather than an illegal shape.
+                    blocks.push(serde_json::json!({
+                        "type": "text",
+                        "text": TOOL_IMAGE_PLACEHOLDER
+                    }));
+                    let content = AnthropicMessageContent::Blocks(blocks);
+                    messages.push(AnthropicMessage {
+                        role: msg.role.clone(),
+                        content,
+                    });
+                    continue;
+                }
+
                 let (text, images) = message_text_and_images(msg.content.as_ref())?;
                 if !text.is_empty() {
                     blocks.push(serde_json::json!({ "type": "text", "text": text }));
                 }
                 for image in images {
+                    // Regular (non-tool) vision images keep the explicit
+                    // error: §3.4's "refuse, don't silently drop" applies to
+                    // what the user explicitly attached.
                     blocks.push(anthropic_image_block(&image)?);
                 }
             }
@@ -584,28 +772,56 @@ pub fn convert_anthropic_stream_chunk_to_openai(
 /// Convert an OpenAI-format chat request to Gemini-native format.
 ///
 /// Images become Gemini parts: base64 images (`data:` URLs) map to
-/// `inlineData`, http(s) URLs map to `fileData`. A tool-result part has no
-/// place in a `functionResponse`, so image parts inside tool messages are an
-/// explicit error rather than a silent drop.
-pub fn convert_openai_to_gemini(req: &OpenAIChatRequest) -> Result<GeminiChatRequest, ProxyError> {
+/// `inlineData`, http(s) URLs map to `fileData`. A `functionResponse` part is
+/// single-part text, so image parts inside tool messages follow the route's
+/// fallback: rejected (the default) or replaced by a visible placeholder —
+/// promotion has no valid home there without breaking the function
+/// call/response pairing, so `prefer_promote` degrades to the placeholder.
+pub fn convert_openai_to_gemini(
+    req: &OpenAIChatRequest,
+    fallback: ToolImageFallback,
+) -> Result<GeminiChatRequest, ProxyError> {
     let mut contents = Vec::with_capacity(req.messages.len());
     for m in &req.messages {
         if m.role == "tool" {
-            // Tool results must be a single functionResponse part; anything
-            // else in there (images included) has no representation.
+            // Tool results must be a single functionResponse part; images have
+            // no representation there and follow the route's fallback policy.
             let (text, images) = message_text_and_images(m.content.as_ref())?;
+            let mut response_text = text;
             if !images.is_empty() {
-                return Err(ProxyError::UnsupportedContent(
-                    "tool result carries image content; Gemini functionResponse parts are text-only"
-                        .to_string(),
-                ));
+                match fallback {
+                    ToolImageFallback::Reject => {
+                        return Err(ProxyError::UnsupportedContent(
+                            "tool result carries image content; Gemini functionResponse parts are text-only (set route tool_image_fallback to placeholder or prefer_promote to forward it)"
+                                .to_string(),
+                        ));
+                    }
+                    ToolImageFallback::Placeholder | ToolImageFallback::PreferPromote => {
+                        // functionResponse is single-part text; promotion has
+                        // no valid home here (an image would have to leave the
+                        // function call/response pairing), so promote degrades
+                        // to the same visible placeholder.
+                        for _ in &images {
+                            tracing::info!(
+                                tool_use_id = %m.tool_call_id.clone().unwrap_or_default(),
+                                "tool message image(s) replaced with placeholder text (route tool_image_fallback)"
+                            );
+                        }
+                        for _ in &images {
+                            if !response_text.is_empty() {
+                                response_text.push('\n');
+                            }
+                            response_text.push_str(TOOL_IMAGE_PLACEHOLDER);
+                        }
+                    }
+                }
             }
             contents.push(GeminiContent {
                 role: "model".to_string(),
                 parts: vec![GeminiPart {
                     function_response: Some(GeminiFunctionResponse {
                         name: m.name.clone().unwrap_or_default(),
-                        response: text,
+                        response: response_text,
                     }),
                     ..Default::default()
                 }],
@@ -1226,13 +1442,22 @@ pub fn format_responses_sse_done() -> String {
 ///
 /// `image` blocks are translated into OpenAI `image_url` parts (base64
 /// sources become data URLs), so a vision-capable upstream receives the same
-/// picture the client sent. Images inside `tool_result` blocks have no OpenAI
-/// representation at all — tool messages carry plain string content — and are
-/// an explicit error rather than a silent drop.
+/// picture the client sent. Images inside `tool_result` blocks are preserved
+/// as a *lift*: a user message carrying `image_url` parts is inserted right
+/// after the tool message (the OpenAI convention for tool-produced images),
+/// tagged with a traceable marker. Only the route's explicit `reject`
+/// (or the default, which is `reject`) refuses here with 422; the degrading
+/// rewrite — placeholder text, folded lifts — happens per upstream attempt in
+/// `proxy::tool_image`, so failover candidates with different capabilities
+/// each get the request in the shape they can actually express.
 pub fn convert_anthropic_messages_to_chat(
     req: &AnthropicMessagesRequest,
+    fallback: ToolImageFallback,
 ) -> Result<OpenAIChatRequest, ProxyError> {
     let mut messages: Vec<OpenAIMessage> = Vec::new();
+    // Images lifted out of `tool_result` blocks under `PreferPromote`, waiting
+    // to ride the user message that must follow their tool message.
+    let mut promoted: Vec<VisionImage> = Vec::new();
     // `thinking` blocks (an assistant turn replayed with its reasoning) and the
     // top-level `thinking` config both feed the same signal: the request wants
     // reasoning. The exact budget cannot survive the OpenAI-shaped intermediate
@@ -1346,7 +1571,17 @@ pub fn convert_anthropic_messages_to_chat(
                             }));
                         }
                         "tool_result" => {
-                            // Tool results are separate OpenAI "tool" messages
+                            // Tool results are separate OpenAI "tool"
+                            // messages. Nested images are preserved as lift
+                            // candidates here: which route policy applies is
+                            // re-decided per upstream attempt (failover can
+                            // move the request to a vision-capable
+                            // candidate), so this conversion keeps the
+                            // request faithful and only `reject` refuses
+                            // outright. The per-attempt pass
+                            // (`proxy::tool_image`) inlines the placeholder
+                            // or demotes lifts for upstreams that cannot
+                            // carry them.
                             let tool_use_id = block
                                 .get("tool_use_id")
                                 .and_then(|v| v.as_str())
@@ -1355,28 +1590,42 @@ pub fn convert_anthropic_messages_to_chat(
                             let result_text = match block.get("content") {
                                 Some(serde_json::Value::String(s)) => s.clone(),
                                 Some(serde_json::Value::Array(arr)) => {
-                                    // Blocks may nest images (screenshots from a
-                                    // computer-use tool, say). OpenAI tool messages
-                                    // carry plain string content, so there is no
-                                    // honest way to forward them.
+                                    let mut tool_images: Vec<VisionImage> = Vec::new();
+                                    let mut tool_texts: Vec<String> = Vec::new();
                                     for part in arr {
-                                        if part.get("type").and_then(|t| t.as_str())
-                                            == Some("image")
-                                        {
-                                            return Err(ProxyError::UnsupportedContent(
-                                                "tool_result carries an image; OpenAI tool messages cannot express it"
-                                                    .to_string(),
-                                            ));
+                                        match part.get("type").and_then(|t| t.as_str()) {
+                                            Some("image") => {
+                                                let image = anthropic_image_from_block(part)?;
+                                                match fallback {
+                                                    ToolImageFallback::Reject => {
+                                                        return Err(ProxyError::UnsupportedContent(
+                                                            "tool_result carries an image; OpenAI tool messages cannot express it (set route tool_image_fallback to placeholder or prefer_promote to forward it instead)"
+                                                                .to_string(),
+                                                        ));
+                                                    }
+                                                    ToolImageFallback::Placeholder
+                                                    | ToolImageFallback::PreferPromote => {
+                                                        // Keep the image: the
+                                                        // per-attempt pass
+                                                        // decides between
+                                                        // placeholder and
+                                                        // promotion per
+                                                        // upstream.
+                                                        tool_images.push(image);
+                                                    }
+                                                }
+                                            }
+                                            _ => {
+                                                if let Some(t) =
+                                                    part.get("text").and_then(|t| t.as_str())
+                                                {
+                                                    tool_texts.push(t.to_string());
+                                                }
+                                            }
                                         }
                                     }
-                                    arr.iter()
-                                        .filter_map(|part| {
-                                            part.get("text")
-                                                .and_then(|t| t.as_str())
-                                                .map(String::from)
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join("\n")
+                                    promoted.extend(tool_images);
+                                    tool_texts.join("\n")
                                 }
                                 Some(other) => other.to_string(),
                                 None => String::new(),
@@ -1384,9 +1633,45 @@ pub fn convert_anthropic_messages_to_chat(
                             messages.push(OpenAIMessage {
                                 role: "tool".to_string(),
                                 content: Some(MessageContent::String(result_text)),
-                                tool_call_id: Some(tool_use_id),
+                                tool_call_id: Some(tool_use_id.clone()),
                                 ..Default::default()
                             });
+                            if !promoted.is_empty() {
+                                // The user message carrying the lifted images
+                                // must come *after* the tool message it
+                                // belongs to, and before whatever turn the
+                                // client sent next. The trailing marker text
+                                // makes the lift identifiable downstream (the
+                                // per-attempt pass folds it back into the
+                                // tool message when the upstream cannot
+                                // express images).
+                                let mut parts: Vec<serde_json::Value> = promoted
+                                    .drain(..)
+                                    .map(|image| {
+                                        let url = match image {
+                                            VisionImage::Base64 { media_type, data } => {
+                                                format!("data:{};base64,{}", media_type, data)
+                                            }
+                                            VisionImage::Url(url) => url,
+                                        };
+                                        serde_json::json!({
+                                            "type": "image_url",
+                                            "image_url": { "url": url }
+                                        })
+                                    })
+                                    .collect();
+                                parts.push(serde_json::json!({
+                                    "type": "text",
+                                    "text": crate::proxy::tool_image::tool_image_lift_marker(
+                                        &tool_use_id
+                                    )
+                                }));
+                                messages.push(OpenAIMessage {
+                                    role: "user".to_string(),
+                                    content: Some(MessageContent::Array(parts)),
+                                    ..Default::default()
+                                });
+                            }
                         }
                         other => {
                             tracing::debug!(

@@ -231,6 +231,58 @@ routes:
 - The map follows the route, so during failover each upstream candidate uses
   its own map.
 
+### Tool-Result Image Fallback
+
+Claude Code (and any Anthropic SDK client) sends images returned by tools —
+screenshots, `Read` on an image file, MCP tools — back as images embedded in
+`tool_result` blocks on the next request. The default policy is
+`prefer_promote`: the image is lifted into a user message right after the tool
+message (the OpenAI-ecosystem convention), so a vision-capable upstream
+receives the real picture. A route can pick a different treatment:
+
+| `tool_image_fallback` | `vision` | tool_result carries an image |
+|---|---|---|
+| `reject` | any | 422 (the historical behaviour, explicit) |
+| `placeholder` | any | forwarded with a visible placeholder line |
+| `prefer_promote` (default) | `true` | lifted into a following user message — the image reaches the upstream |
+| `prefer_promote` (default) | `false` | placeholder text — a text-only route succeeds on the **first** request, no trial and error |
+| `prefer_promote` (default) | undeclared | static judgement by wire shape: promoted where the provider can carry it (passthrough, Anthropic as image blocks), degraded to the placeholder where it cannot (Gemini `functionResponse`, Ollama tool messages) |
+
+```yaml
+routes:
+  - model_name: "glm-insightst"
+    provider_type: "openai-compatible"
+    url: "https://example.com/v1/chat/completions"
+    vision: false                        # text-only model: declare it, first request succeeds
+    tool_image_fallback: "prefer_promote"  # the default, spelled out
+    enabled: true
+```
+
+- **Default change**: `prefer_promote` is the default as of this release
+  (previously a `tool_result` image failed the whole conversation with a
+  422). A text-only openai-compatible upstream without a `vision: false`
+  declaration will receive the promoted image and may 400 or silently ignore
+  it — the proxy cannot distinguish these, so text-only routes should
+  declare `vision: false`.
+- The placeholder text names what was omitted and why (in English, so the
+  model understands it): `[image omitted: an image was returned by the tool,
+  but this model cannot view images]`.
+- Degradation is observable: one info log per degraded request (route,
+  tool-use id, image count) and an `X-Lumina-Dropped-Params` response entry
+  (`tool_result.image->placeholder` or `tool_result.image->user`).
+- On the Anthropic upstream shape a promoted image rides the same user
+  message as its `tool_result`, as `image` blocks; a URL image Anthropic
+  cannot represent degrades to the placeholder instead of failing the
+  request.
+- The policy is per attempt: with failover, each candidate applies its own
+  route's `tool_image_fallback`/`vision` — a `vision: true` first candidate
+  failing over to `vision: false` re-judges per its own declaration.
+- Applies to `/v1/messages` inbound (`tool_result` images) and the
+  conversion paths toward Anthropic/Gemini/Ollama upstreams (tool-message
+  images). Passthrough providers (openai / openai-compatible) forward
+  regular images untouched. Explicitly attached (non-tool) images keep the
+  explicit refusal when the upstream cannot take them.
+
 ## API Endpoints
 
 ### Proxy Endpoints

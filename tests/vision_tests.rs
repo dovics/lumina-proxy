@@ -406,7 +406,7 @@ async fn anthropic_inbound_image_reaches_anthropic_upstream_unchanged() {
 }
 
 #[tokio::test]
-async fn anthropic_inbound_image_inside_tool_result_is_rejected_not_dropped() {
+async fn anthropic_inbound_image_inside_tool_result_is_rejected_not_dropped_on_reject() {
     let upstream = MockUpstream::with_reply(Reply::Json(openai_reply("unused", 1, 1))).await;
 
     let routes = format!(
@@ -415,6 +415,7 @@ async fn anthropic_inbound_image_inside_tool_result_is_rejected_not_dropped() {
     provider_type: "openai-compatible"
     url: "{url}/v1/chat/completions"
     api_key: "test-key"
+    tool_image_fallback: "reject"
     enabled: true"#,
         url = upstream.url
     );

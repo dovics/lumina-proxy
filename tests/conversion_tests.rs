@@ -35,7 +35,7 @@ fn test_openai_to_ollama_conversion() {
         ..Default::default()
     };
 
-    let ollama_req = convert_openai_to_ollama(&openai_req).unwrap();
+    let ollama_req = convert_openai_to_ollama(&openai_req, Default::default()).unwrap();
     assert_eq!(ollama_req.model, "llama3:8b");
     assert_eq!(ollama_req.messages[0].role, "user");
     assert_eq!(ollama_req.messages[0].content, "Hello!");
@@ -128,7 +128,7 @@ fn test_openai_to_anthropic_conversion() {
         ..Default::default()
     };
 
-    let anthropic_req = convert_openai_to_anthropic(&openai_req).unwrap();
+    let anthropic_req = convert_openai_to_anthropic(&openai_req, Default::default()).unwrap();
     assert_eq!(anthropic_req.model, "claude-3-opus-20240229");
     assert_eq!(
         anthropic_req.system.as_ref().map(|s| s.as_text()),
@@ -162,7 +162,7 @@ fn test_openai_to_anthropic_no_system_message() {
         ..Default::default()
     };
 
-    let anthropic_req = convert_openai_to_anthropic(&openai_req).unwrap();
+    let anthropic_req = convert_openai_to_anthropic(&openai_req, Default::default()).unwrap();
     assert_eq!(anthropic_req.model, "claude-3-sonnet");
     assert!(anthropic_req.system.is_none());
     assert_eq!(anthropic_req.messages.len(), 1);
@@ -248,7 +248,7 @@ fn test_openai_to_gemini_conversion() {
         ..Default::default()
     };
 
-    let gemini_req = convert_openai_to_gemini(&openai_req).unwrap();
+    let gemini_req = convert_openai_to_gemini(&openai_req, Default::default()).unwrap();
     assert_eq!(gemini_req.contents.len(), 3);
     assert_eq!(gemini_req.contents[0].role, "user");
     assert_eq!(
@@ -394,7 +394,7 @@ fn test_convert_openai_message_with_tool_calls_to_ollama() {
         ..Default::default()
     };
 
-    let ollama_req = convert_openai_to_ollama(&req).unwrap();
+    let ollama_req = convert_openai_to_ollama(&req, Default::default()).unwrap();
     // Verify tools are converted
     assert!(ollama_req.tools.is_some());
 }
@@ -429,7 +429,7 @@ fn test_convert_openai_message_with_tool_to_anthropic() {
         ..Default::default()
     };
 
-    let anthropic_req = convert_openai_to_anthropic(&req).unwrap();
+    let anthropic_req = convert_openai_to_anthropic(&req, Default::default()).unwrap();
     // Anthropic has tools at request level
     assert!(anthropic_req.tools.is_some());
 }
@@ -464,7 +464,7 @@ fn test_convert_openai_message_with_tool_to_gemini() {
         ..Default::default()
     };
 
-    let gemini_req = convert_openai_to_gemini(&req).unwrap();
+    let gemini_req = convert_openai_to_gemini(&req, Default::default()).unwrap();
     // Gemini has tools in contents or generation_config
     assert!(gemini_req.tools.is_some());
 }
@@ -789,7 +789,7 @@ fn test_anthropic_messages_request_to_chat() {
     });
 
     let req: AnthropicMessagesRequest = serde_json::from_value(raw).unwrap();
-    let chat = convert_anthropic_messages_to_chat(&req).unwrap();
+    let chat = convert_anthropic_messages_to_chat(&req, Default::default()).unwrap();
 
     assert_eq!(chat.model, "claude-3-5-sonnet");
     assert_eq!(chat.max_tokens, Some(512));
@@ -830,7 +830,7 @@ fn test_anthropic_tool_use_and_tool_result_roundtrip_to_chat() {
     });
 
     let req: AnthropicMessagesRequest = serde_json::from_value(raw).unwrap();
-    let chat = convert_anthropic_messages_to_chat(&req).unwrap();
+    let chat = convert_anthropic_messages_to_chat(&req, Default::default()).unwrap();
 
     assert_eq!(chat.messages.len(), 3);
     let assistant = &chat.messages[1];

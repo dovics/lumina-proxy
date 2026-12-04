@@ -8,6 +8,31 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Default change: tool-result images are promoted instead of refused
+  (breaking).** Claude Code sends images returned by tools (screenshots,
+  `Read` on images, MCP tools) back embedded in `tool_result` blocks on the
+  next `/v1/messages` request; the proxy used to refuse the whole
+  conversation with a 422. The default is now `tool_image_fallback:
+  "prefer_promote"`: the image is lifted into a user message right after the
+  tool message, so a vision-capable upstream receives the real picture.
+  Routes gain a `vision` declaration for the model behind them:
+  `vision: false` (text-only models) degrades the image to a visible
+  placeholder on the first request — no trial and error, no fragile
+  error-driven learning. Undeclared `vision` is judged statically from the
+  provider's wire shape (promoted on passthrough and Anthropic — as `image`
+  blocks beside the `tool_result`; degraded to the placeholder on Gemini
+  `functionResponse` and Ollama tool messages, which have no valid home for
+  a promoted image). A URL image an Anthropic upstream cannot represent
+  degrades to the placeholder as well. `tool_image_fallback: "placeholder"`
+  and `"reject"` (the historical 422, now an explicit spelling) remain
+  available. Degradation is always observable — an info log with route /
+  tool-use id / image count plus an `X-Lumina-Dropped-Params` response entry
+  (`tool_result.image->placeholder` or `tool_result.image->user`) — never a
+  silent drop. The policy applies per upstream attempt: on failover each
+  candidate re-judges by its own route config. Explicitly attached
+  (non-tool) images keep the explicit refusal when the upstream cannot take
+  them.
+
 - **Per-route `reasoning_effort_override`: a map for effort dialects.**
   Reasoning gateways disagree on the `reasoning_effort` vocabulary — OpenAI's
   official tiers are `low/medium/high`, but the DeepSeek V4.1 gateway only

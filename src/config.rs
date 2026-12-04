@@ -297,6 +297,57 @@ impl StatisticsConfig {
     }
 }
 
+/// What a route does with images embedded in `tool_result` blocks (Anthropic
+/// inbound) or tool messages (OpenAI inbound).
+///
+/// Tool-result images have no native representation in OpenAI tool messages
+/// (plain string content) nor in Anthropic `tool_result` blocks, so a
+/// screenshot-style tool used against a text-only upstream used to kill the
+/// whole conversation with a 422. Per-route policy picks between refusing and
+/// degrading — degradation is always *visible* (placeholder text the model can
+/// read, plus a `X-Lumina-Dropped-Params` report), never a silent drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolImageFallback {
+    /// Refuse the request with 422. `reject` is its explicit spelling.
+    Reject,
+    /// Replace each embedded image with an explicit one-line placeholder and
+    /// forward the rest, so the conversation continues and the model knows an
+    /// image was omitted (and why).
+    Placeholder,
+    /// Lift images out of the tool result into a user message right after it
+    /// (the OpenAI-ecosystem convention for tool-produced images), so a
+    /// vision-capable upstream receives the real picture. Text stays in the
+    /// tool message. This is the default; a route that cannot see images
+    /// declares `vision: false` and gets the placeholder instead — first
+    /// request succeeds, no trial and error.
+    #[default]
+    PreferPromote,
+}
+
+/// Whether the model behind a route can see images. The proxy cannot probe
+/// this statically, so it is a declaration: absent is read as "let the proxy
+/// judge from the wire shape" (see `effective_vision`); text-only models
+/// should declare `vision: false` so tool-result images degrade to the
+/// placeholder on the first request instead of possibly hitting the upstream
+/// with an image it will reject or silently ignore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+pub struct VisionFlag(#[serde(default, deserialize_with = "deserialize_vision")] pub Option<bool>);
+
+fn deserialize_vision<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(bool::deserialize(deserializer)?))
+}
+
+impl VisionFlag {
+    /// The declared value, if any.
+    pub fn declared(&self) -> Option<bool> {
+        self.0
+    }
+}
+
 /// Default weight for a route when `weight` is not specified in config
 fn default_weight() -> u32 {
     1
@@ -343,11 +394,40 @@ pub struct RouteConfig {
     /// not inject.
     #[serde(default)]
     pub reasoning_effort_override: Option<std::collections::HashMap<String, String>>,
+    /// What to do with images embedded in tool results on this route
+    /// (`prefer_promote` = the default, lift into a following user message;
+    /// `placeholder` = forward with a visible placeholder line; `reject` =
+    /// 422, the historical behaviour as an explicit spelling).
+    #[serde(default)]
+    pub tool_image_fallback: ToolImageFallback,
+    /// Whether the model behind this route can see images. Absent: the proxy
+    /// judges from the static wire shape of this provider/direction.
+    #[serde(default)]
+    pub vision: VisionFlag,
     /// Whether this route is enabled
     pub enabled: bool,
 }
 
 impl RouteConfig {
+    /// Whether a promoted/inline tool image may actually be sent upstream on
+    /// this route. Declared `vision` wins; otherwise the static wire shape
+    /// decides: can this provider/direction carry an image at all?
+    /// (Anthropic outbound cannot take URL images, but the promote path only
+    /// sends base64 data URLs from the inbound lift, so Anthropic counts as
+    /// image-capable here; Gemini carries inline base64 and file URLs;
+    /// Ollama carries base64. The truly blind spots are none — every
+    /// provider's wire can hold a base64 image somewhere.)
+    pub fn effective_vision(&self) -> bool {
+        if let Some(v) = self.vision.declared() {
+            return v;
+        }
+        // Undeclared: every provider wire shape can carry a (base64) image,
+        // so promotion proceeds — the route opted into the default knowing
+        // the trade-off documented in README (a text-only upstream may 400
+        // or silently ignore the image).
+        true
+    }
+
     /// The value to send upstream instead of `effort`, per this route's
     /// `reasoning_effort_override` map. `None` when no rewrite applies: the
     /// route has no map, or `effort` is not listed in it.

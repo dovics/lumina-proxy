@@ -83,11 +83,15 @@ async fn attempt_streaming(
     streaming_req.stream = Some(true);
     streaming_req.model = route.upstream_model().to_string();
     crate::proxy::reasoning_override::apply_reasoning_effort_override(&mut streaming_req, route);
+    // Tool-result image policy for THIS attempt (mirrors the non-streaming
+    // path), so streaming and non-streaming degrade identically.
+    crate::proxy::tool_image::apply_tool_image_fallback(&mut streaming_req, route)
+        .map_err(AttemptFailure::unsupported)?;
 
     let prompt_tokens = count_prompt_tokens(&streaming_req);
 
     let body = match route.provider_type {
-        ProviderType::Ollama => convert_openai_to_ollama(&streaming_req)
+        ProviderType::Ollama => convert_openai_to_ollama(&streaming_req, route.tool_image_fallback)
             .map_err(AttemptFailure::unsupported)
             .and_then(|outgoing| {
                 serde_json::to_vec(&outgoing).map_err(|e| {
@@ -95,18 +99,20 @@ async fn attempt_streaming(
                 })
             }),
 
-        ProviderType::Anthropic => convert_openai_to_anthropic(&streaming_req)
-            .map_err(AttemptFailure::unsupported)
-            .and_then(|outgoing| {
-                serde_json::to_vec(&outgoing).map_err(|e| {
-                    AttemptFailure::Malformed(format!(
-                        "Failed to serialize Anthropic request: {}",
-                        e
-                    ))
+        ProviderType::Anthropic => {
+            convert_openai_to_anthropic(&streaming_req, route.tool_image_fallback)
+                .map_err(AttemptFailure::unsupported)
+                .and_then(|outgoing| {
+                    serde_json::to_vec(&outgoing).map_err(|e| {
+                        AttemptFailure::Malformed(format!(
+                            "Failed to serialize Anthropic request: {}",
+                            e
+                        ))
+                    })
                 })
-            }),
+        }
 
-        ProviderType::Gemini => convert_openai_to_gemini(&streaming_req)
+        ProviderType::Gemini => convert_openai_to_gemini(&streaming_req, route.tool_image_fallback)
             .map_err(AttemptFailure::unsupported)
             .and_then(|outgoing| {
                 serde_json::to_vec(&outgoing).map_err(|e| {

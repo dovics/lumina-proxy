@@ -137,7 +137,11 @@ pub async fn messages_handler(
         "Routed Anthropic Messages request to weighted upstream"
     );
 
-    let mut chat_req = match convert_anthropic_messages_to_chat(&req) {
+    // The tool-result image policy is per attempt (each failover candidate
+    // applies its own route's setting), so the inbound conversion accepts
+    // every degraded shape and `attempt_tool_images` re-tightens it per
+    // upstream. `route` here decides what the FIRST attempt allows.
+    let mut chat_req = match convert_anthropic_messages_to_chat(&req, route.tool_image_fallback) {
         Ok(r) => r,
         Err(e) => {
             return match e {
@@ -161,6 +165,26 @@ pub async fn messages_handler(
             };
         }
     };
+    // When the request carries tool-result images, report how they are being
+    // handled (the first candidate's policy is what the caller's request hits
+    // first; a failover logs its own rewrite). This is the observability that
+    // makes the downgrade visible instead of silent.
+    let tool_image_drops = count_degraded_tool_images(&chat_req);
+    let dropped_header = if tool_image_drops > 0 {
+        let entry = crate::proxy::tool_image::dropped_params_entry(route)
+            .expect("a non-reject route with tool images always has a treatment");
+        tracing::info!(
+            model = %model,
+            route = %route.model_name,
+            upstream = %route.upstream_label(),
+            degraded_images = tool_image_drops,
+            action = %entry,
+            "tool_result image(s) degraded per route tool_image_fallback"
+        );
+        Some(entry)
+    } else {
+        None
+    };
     let is_streaming = req.stream.unwrap_or(false);
     chat_req.stream = Some(is_streaming);
 
@@ -168,7 +192,10 @@ pub async fn messages_handler(
         let prompt_tokens = count_prompt_tokens(&chat_req) as u32;
         match handle_streaming(&state, chat_req, &model, Some(request_id)).await {
             Ok(response) => {
-                let (parts, body) = response.into_parts();
+                let (mut parts, body) = response.into_parts();
+                if let Some(entry) = &dropped_header {
+                    append_dropped_params_header(&mut parts.headers, entry);
+                }
                 let message_id = format!(
                     "msg_{}",
                     std::time::SystemTime::now()
@@ -210,7 +237,11 @@ pub async fn messages_handler(
             Ok(chat_resp) => {
                 let mut resp = convert_chat_to_anthropic_messages(&chat_resp);
                 resp.model = model;
-                (StatusCode::OK, Json(resp)).into_response()
+                let mut response = (StatusCode::OK, Json(resp)).into_response();
+                if let Some(entry) = &dropped_header {
+                    append_dropped_params_header(response.headers_mut(), entry);
+                }
+                response
             }
             Err(failure) => {
                 let status = failure.status_code();
@@ -245,7 +276,7 @@ pub async fn count_tokens_handler(bytes: Bytes) -> Response {
         }
     };
 
-    let chat_req = match convert_anthropic_messages_to_chat(&req) {
+    let chat_req = match convert_anthropic_messages_to_chat(&req, Default::default()) {
         Ok(r) => r,
         Err(e) => {
             return anthropic_error(
@@ -262,6 +293,59 @@ pub async fn count_tokens_handler(bytes: Bytes) -> Response {
         Json(json!({ "input_tokens": input_tokens })),
     )
         .into_response()
+}
+
+// =============================================================================
+// Dropped-params reporting for degraded tool images
+// =============================================================================
+
+/// Append one entry to the `X-Lumina-Dropped-Params` response header,
+/// preserving anything already on it (an upstream's own header wins for the
+/// same name, so only ours is ever present, but the conversion pipeline may
+/// have set it before us).
+fn append_dropped_params_header(headers: &mut axum::http::HeaderMap, entry: &str) {
+    const NAME: &str = crate::proxy::dropped_params::DROPPED_PARAMS_HEADER;
+    let value = match headers.get(NAME).and_then(|v| v.to_str().ok()) {
+        Some(existing) => format!("{},{}", existing, entry),
+        None => entry.to_string(),
+    };
+    if let (Ok(name), Ok(value)) = (
+        axum::http::HeaderName::try_from(NAME),
+        axum::http::HeaderValue::try_from(value),
+    ) {
+        headers.insert(name, value);
+    }
+}
+
+/// When the inbound conversion degraded images (placeholder or promote),
+/// report the loss on the response header so the downgrade is observable.
+fn count_degraded_tool_images(req: &OpenAIChatRequest) -> usize {
+    use crate::proxy::tool_image::LIFT_MARKER_PREFIX;
+    let mut count = 0usize;
+    for m in &req.messages {
+        if m.role == "user"
+            && m.content
+                .as_ref()
+                .is_some_and(|c| c.as_string().contains(LIFT_MARKER_PREFIX))
+        {
+            count += 1;
+            continue;
+        }
+        if m.role == "tool"
+            && m.content.as_ref().is_some_and(|c| match c {
+                MessageContent::String(s) => s.contains(crate::convert::TOOL_IMAGE_PLACEHOLDER),
+                MessageContent::Array(parts) => parts.iter().any(|p| {
+                    p.get("text")
+                        .and_then(|t| t.as_str())
+                        .map(|t| t.contains(crate::convert::TOOL_IMAGE_PLACEHOLDER))
+                        .unwrap_or(false)
+                }),
+            })
+        {
+            count += 1;
+        }
+    }
+    count
 }
 
 // =============================================================================

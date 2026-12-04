@@ -123,7 +123,8 @@ fn gemini_request_serializes_to_camel_case() {
         ..Default::default()
     };
 
-    let wire = serde_json::to_value(convert_openai_to_gemini(&req).unwrap()).unwrap();
+    let wire =
+        serde_json::to_value(convert_openai_to_gemini(&req, Default::default()).unwrap()).unwrap();
 
     // camelCase keys the real API requires
     assert_eq!(wire["generationConfig"]["maxOutputTokens"], 256);
@@ -190,7 +191,8 @@ fn anthropic_request_serializes_wire_shape() {
         ..Default::default()
     };
 
-    let wire = serde_json::to_value(convert_openai_to_anthropic(&req).unwrap()).unwrap();
+    let wire = serde_json::to_value(convert_openai_to_anthropic(&req, Default::default()).unwrap())
+        .unwrap();
     assert_eq!(wire["system"], "be terse");
     assert_eq!(wire["max_tokens"], 128);
     assert_eq!(wire["stop_sequences"][0], "STOP");
@@ -218,8 +220,8 @@ const ANTHROPIC_INBOUND_FULL: &str = r#"{
 fn anthropic_inbound_thinking_top_k_metadata_tool_choice_survive() {
     let req: AnthropicMessagesRequest =
         serde_json::from_str(ANTHROPIC_INBOUND_FULL).expect("must parse a real Claude Code body");
-    let chat =
-        lumina::convert::convert_anthropic_messages_to_chat(&req).expect("conversion must succeed");
+    let chat = lumina::convert::convert_anthropic_messages_to_chat(&req, Default::default())
+        .expect("conversion must succeed");
 
     // top_k and metadata ride the internal request.
     assert_eq!(
@@ -247,8 +249,10 @@ fn anthropic_inbound_thinking_top_k_metadata_tool_choice_survive() {
 
     // And the full outbound wire shape toward an Anthropic upstream keeps all
     // of it: top_k, metadata, thinking budget, named tool_choice.
-    let wire =
-        serde_json::to_value(lumina::convert::convert_openai_to_anthropic(&chat).unwrap()).unwrap();
+    let wire = serde_json::to_value(
+        lumina::convert::convert_openai_to_anthropic(&chat, Default::default()).unwrap(),
+    )
+    .unwrap();
     assert_eq!(wire["top_k"], 20);
     assert_eq!(wire["metadata"]["user_id"], "user_abc");
     assert_eq!(wire["thinking"]["type"], "enabled");
@@ -268,7 +272,8 @@ fn anthropic_inbound_disabled_thinking_stays_off() {
         "messages": [{ "role": "user", "content": "hi" }]
     }"#;
     let req: AnthropicMessagesRequest = serde_json::from_str(raw).unwrap();
-    let chat = lumina::convert::convert_anthropic_messages_to_chat(&req).unwrap();
+    let chat =
+        lumina::convert::convert_anthropic_messages_to_chat(&req, Default::default()).unwrap();
     assert!(
         chat.reasoning_effort.is_none(),
         "thinking disabled must not turn reasoning on"
@@ -291,7 +296,8 @@ fn anthropic_inbound_thinking_block_marks_reasoning() {
         ]
     }"#;
     let req: AnthropicMessagesRequest = serde_json::from_str(raw).unwrap();
-    let chat = lumina::convert::convert_anthropic_messages_to_chat(&req).unwrap();
+    let chat =
+        lumina::convert::convert_anthropic_messages_to_chat(&req, Default::default()).unwrap();
     assert_eq!(chat.reasoning_effort.as_deref(), Some("medium"));
     // The replayed text must still be there.
     let assistant = &chat.messages[1];
@@ -319,10 +325,13 @@ fn anthropic_cache_control_system_blocks_reach_anthropic_upstream() {
         "messages": [{ "role": "user", "content": "hi" }]
     }"#;
     let req: AnthropicMessagesRequest = serde_json::from_str(raw).unwrap();
-    let chat = lumina::convert::convert_anthropic_messages_to_chat(&req).unwrap();
+    let chat =
+        lumina::convert::convert_anthropic_messages_to_chat(&req, Default::default()).unwrap();
 
-    let wire =
-        serde_json::to_value(lumina::convert::convert_openai_to_anthropic(&chat).unwrap()).unwrap();
+    let wire = serde_json::to_value(
+        lumina::convert::convert_openai_to_anthropic(&chat, Default::default()).unwrap(),
+    )
+    .unwrap();
     let blocks = wire["system"].as_array().expect("block-form system");
     assert_eq!(blocks[0]["type"], "text");
     assert_eq!(blocks[0]["text"], "You are terse.");
@@ -350,9 +359,12 @@ fn anthropic_tool_conversation_round_trips_through_proxy() {
         ]
     }"#;
     let req: AnthropicMessagesRequest = serde_json::from_str(raw).unwrap();
-    let chat = lumina::convert::convert_anthropic_messages_to_chat(&req).unwrap();
-    let wire =
-        serde_json::to_value(lumina::convert::convert_openai_to_anthropic(&chat).unwrap()).unwrap();
+    let chat =
+        lumina::convert::convert_anthropic_messages_to_chat(&req, Default::default()).unwrap();
+    let wire = serde_json::to_value(
+        lumina::convert::convert_openai_to_anthropic(&chat, Default::default()).unwrap(),
+    )
+    .unwrap();
 
     let assistant = &wire["messages"][1];
     assert_eq!(assistant["content"][0]["type"], "tool_use");
@@ -375,14 +387,17 @@ fn anthropic_inbound_tool_choice_any_maps_to_required() {
         "messages": [{ "role": "user", "content": "hi" }]
     }"#;
     let req: AnthropicMessagesRequest = serde_json::from_str(raw).unwrap();
-    let chat = lumina::convert::convert_anthropic_messages_to_chat(&req).unwrap();
+    let chat =
+        lumina::convert::convert_anthropic_messages_to_chat(&req, Default::default()).unwrap();
     assert_eq!(
         chat.tool_choice,
         Some(OpenAIToolChoice::String("required".to_string()))
     );
     // and back out toward Anthropic it is `any` again.
-    let wire =
-        serde_json::to_value(lumina::convert::convert_openai_to_anthropic(&chat).unwrap()).unwrap();
+    let wire = serde_json::to_value(
+        lumina::convert::convert_openai_to_anthropic(&chat, Default::default()).unwrap(),
+    )
+    .unwrap();
     assert_eq!(wire["tool_choice"]["type"], "any");
 }
 

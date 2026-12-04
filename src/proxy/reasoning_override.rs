@@ -94,6 +94,8 @@ mod tests {
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect::<HashMap<_, _>>()
             }),
+            tool_image_fallback: crate::config::ToolImageFallback::default(),
+            vision: Default::default(),
             enabled: true,
         }
     }

@@ -35,6 +35,7 @@ pub mod request_id;
 pub mod responses_convert;
 pub mod state;
 pub mod streaming;
+pub mod tool_image;
 pub mod tools;
 pub mod url;
 
